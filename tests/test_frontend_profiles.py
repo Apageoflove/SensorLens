@@ -77,6 +77,8 @@ const loadConversionProfiles = async () => { S.profiles.push({name: posted.name}
   console.log('profile-state-ok');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """
-    result = subprocess.run([NODE, "-"], input=script, text=True, capture_output=True, timeout=30)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "profile-state-ok" in result.stdout
+    result = subprocess.run([NODE, "-"], input=script.encode("utf-8"), capture_output=True, timeout=30)
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    assert result.returncode == 0, stdout + stderr
+    assert "profile-state-ok" in stdout
