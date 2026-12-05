@@ -219,6 +219,8 @@ class Evidence:
                                                                                (a.camera is None and single))]
         img = Image.open(io.BytesIO(ds.read_image(frame, cam_name))).convert("L")
         cam0 = self.cam_s.camera
+        if cam0.width is None or cam0.height is None:
+            cam0 = cam0.at_size(*img.size)
         self.scale = min(1.0, WORK_WIDTH / cam0.width)
         img = img.resize((max(1, round(cam0.width * self.scale)), max(1, round(cam0.height * self.scale))))
         self.cam = cam0.scaled(img.width / cam0.width, img.height / cam0.height, img.width, img.height)

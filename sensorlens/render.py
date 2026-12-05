@@ -12,6 +12,7 @@ from .categories import Categories, load_categories
 from .geometry import inv_T, transform_points
 from .motion import deskew, guess_point_times
 from .pointcloud import voxel_downsample
+from .screen import MAX_LAYER_PIXELS, point_layer_from_overlay
 from .schema import KINDS_2D
 
 PALETTE = ["#ff4d4f", "#40a9ff", "#73d13d", "#ffc53d", "#9254de", "#36cfc9", "#ff85c0", "#ffa940",
@@ -148,6 +149,8 @@ def project_polyline(cam: Camera, P: np.ndarray, closed: bool = False, near: flo
                      step: float = 0.5, max_sub: int = 64) -> list[np.ndarray]:
     """投影 3D 折线。先在近平面裁剪，再加密采样，使畸变下的直线正确弯曲。"""
     P = np.asarray(P, dtype=np.float64)
+    if cam.width is None or cam.height is None:
+        raise ValueError("相机分辨率未知，无法投影折线；请补齐 width/height 或本地图片")
     if closed and len(P) > 2:
         P = np.vstack([P, P[:1]])
     runs: list[np.ndarray] = []
@@ -206,12 +209,16 @@ def annotation_2d_items(frame, cam_name: str, warnings: list[str], cats: Categor
     for a in frame.annotations:
         if a.kind not in KINDS_2D:
             continue
+        if a.attrs.get("unresolved") == "unknown_camera":
+            continue
         if a.camera is None and not single:
             unbound += 1
             continue
         if a.camera is not None and a.camera != cam_name:
             continue
         item = _item(a, cats)
+        if not len(a.points):
+            continue
         if a.kind == "points2d":
             item["points"] = a.points
         else:
@@ -224,25 +231,57 @@ def annotation_2d_items(frame, cam_name: str, warnings: list[str], cats: Categor
 
 
 def overlay(ds, frame, cam_name: str, *, lidars: bool = True, annotations: bool = True,
-            max_points: int = 150_000, color_by: str = "depth", near: float = 0.1, sync: bool = True,
-            categories: Categories | None = None, auto_calib: bool = True) -> dict:
+            max_points: int = 150_000, color_by: str = "depth", near: float | None = None, sync: bool = True,
+            categories: Categories | None = None, auto_calib: bool = True, manual_delta: dict | None = None,
+            camera_matrix=None, fix_override: dict | None = None, projection: dict | None = None, style=None, **point_options) -> dict:
     """计算某个相机上的全部投影结果（numpy 数组形式）。
 
     图片损坏且没有完好副本时抛出 ImageCorrupt；auto_calib 时先按序列自动校验 / 修正外参，
     校验结论为“不吻合且修不好”时只给 2D 标注，不给可能误导的 3D 投影。
+    点云可传 PointStyle 或 point_options；点先过滤再抽样，stats 记录每一步的数量。
     """
-    from .autocalib import for_dataset, overrides_for, public
+    from .autocalib import for_dataset, public
+    from .correction import camera_matrix_json, compose_projection, from_json as normalize_manual_delta, overrides_for
     from .integrity import ImageCorrupt
+    from .pointstyle import PointStyle
+    # Python 调用方也可能传入 {} / JSON 字符串；在边界规范化，确保空预览不会绕过保护。
+    manual_delta = normalize_manual_delta(manual_delta)
+    absolute_matrix = camera_matrix_json(camera_matrix)
+    if manual_delta is not None and absolute_matrix is not None:
+        raise ValueError("manual_delta 与 camera_matrix 预览不能同时提供")
     cats = categories or load_categories(None)
+    if style is None:
+        values = {k: v for k, v in point_options.items() if k in PointStyle.__dataclass_fields__ and v is not None}
+    else:
+        values = style.as_dict() if isinstance(style, PointStyle) else dict(style)
+        if "point_size" in values:
+            values["size"] = values.pop("point_size")
+        values.update({k: v for k, v in point_options.items() if k in PointStyle.__dataclass_fields__ and v is not None})
+    if point_options.get("point_size") is not None:
+        values["size"] = point_options["point_size"]
+    if near is not None:
+        values["near"] = near  # 兼容旧 API：显式 near 同时控制点云和标注；默认时分别使用 0.8m / 0.1m
+    ps = PointStyle(**values)
+    ps.validate()
+    clip_near = max(0.1, ps.near)
+    annotation_near = 0.1 if near is None else near
+    if not 1000 <= max_points <= 1_000_000:
+        raise ValueError("max_points 必须在 1000~1000000 之间")
     if cam_name not in frame.cameras:
         raise KeyError(f"相机 {cam_name!r} 不存在，可用: {list(frame.cameras)}")
     if color_by not in COLOR_MODES:
         raise ValueError(f"color_by 可选: {COLOR_MODES}")
     cs = frame.cameras[cam_name]
     cam = cs.camera
-    w, h = (cam.width, cam.height) if cam else image_size(ds, frame, cam_name)
+    if cs.width is not None and cs.height is not None:
+        w, h = cs.width, cs.height
+    else:
+        with Image.open(io.BytesIO(ds.read_image(frame, cam_name))) as im:
+            w, h = im.size
+    if cam is not None and (cam.width != w or cam.height != h):
+        cam = cam.at_size(w, h)
     res = {"frame_id": frame.frame_id, "camera": cam_name, "width": w, "height": h, "points": None,
-           "annotations": [], "warnings": [], "notes": [], "stats": {}, "has_intrinsic": cam is not None,
+           "annotations": [], "warnings": list(frame.warnings), "notes": [], "stats": {}, "has_intrinsic": cam is not None,
            "image": None, "calib": None}
     try:
         st = ds.images_checked.status(ds.image_name(frame, cam_name))
@@ -258,18 +297,41 @@ def overlay(ds, frame, cam_name: str, *, lidars: bool = True, annotations: bool 
     can_3d = cam is not None and cs.T_parent_sensor is not None
     if has_3d and not can_3d:
         res["warnings"].append(f"相机 {cam_name} 缺少{'内参' if cam is None else '外参'}，只能显示 2D 标注")
-    calib = for_dataset(ds).get(frame.sequence, cam_name, sync) if (auto_calib and has_3d and can_3d) else None
-    res["calib"] = public(calib)
+    if projection is not None:
+        res["calib"] = dict(projection.get("calib") or {}, preview=manual_delta is not None)
+        base_fix = fix_override if fix_override is not None else projection.get("fix")
+        guard_status = projection.get("status")
+        show_anyway = bool(projection.get("show_anyway"))
+        calib_message = (projection.get("calib") or {}).get("message") or "标定与图像不吻合，已隐藏 3D 投影"
+    else:
+        calib = for_dataset(ds).get(frame.sequence, cam_name, sync) if (auto_calib and has_3d and can_3d) else None
+        res["calib"] = public(calib)
+        base_fix = fix_override if fix_override is not None else (calib and calib.get("fix"))
+        guard_status = calib["status"] if calib is not None else None
+        show_anyway = bool(calib and calib.get("show_anyway"))
+        calib_message = calib["message"] if calib is not None else "标定与图像不吻合，已隐藏 3D 投影"
+    fix = compose_projection(base_fix, manual_delta, absolute_matrix)
+    previewing = manual_delta is not None or absolute_matrix is not None
+    if previewing:
+        res["calib"] = dict(res["calib"] or {}, preview=True, manual_delta=manual_delta,
+                            camera_matrix=absolute_matrix.tolist() if absolute_matrix is not None else None)
     if has_3d and ds.annotation_yaw():
         res["notes"].append(ds.index_info["annotation_yaw"]["message"])
-    allow_3d = can_3d and not (calib and calib["status"] == "suspect" and not calib.get("show_anyway"))
+    # 明确的手动预览允许绕过“疑似有误不显示 3D”的保护，否则用户在坏投影上根本无法试修正。
+    # 这不会持久化或改变自动结论；界面和返回数据都明确标记 preview。
+    allow_3d = can_3d and (previewing or not (guard_status == "suspect" and not show_anyway))
     if can_3d and not allow_3d:
-        res["warnings"].append(calib["message"])
-    timing = Timing(ds, frame, enabled=sync, overrides=overrides_for(frame, cam_name, calib and calib.get("fix")))
+        res["warnings"].append(calib_message)
+    elif previewing and guard_status == "suspect":
+        res["warnings"].append("正在显示手动修正预览；原自动结论仍为疑似有误，请核对后确认或恢复")
+    timing = Timing(ds, frame, enabled=sync, overrides=overrides_for(frame, cam_name, fix))
     if allow_3d and lidars and frame.lidars:
         us, vs, zs, vals = [], [], [], []
         seen, missing = set(), []
+        filt = {"total": 0, "nonfinite": 0, "behind": 0, "near": 0, "far": 0, "ego": 0,
+                "outside": 0, "in_view": 0, "sampled": 0}
         for lname in frame.lidars:
+            lf = {k: 0 for k in filt}
             try:
                 fname = ds.lidar_name(frame, lname)
                 if fname in seen:
@@ -283,12 +345,38 @@ def overlay(ds, frame, cam_name: str, *, lidars: bool = True, annotations: bool 
             except Exception as e:  # noqa: BLE001
                 res["warnings"].append(f"雷达 {lname}: {e}")
                 continue
+            lf["total"] += len(pts)
+            good = np.isfinite(pts[:, :3]).all(axis=1)
+            lf["nonfinite"] += int((~good).sum())
+            pts = pts[good]
             dt = timing.dt_ms(cam_name, lname)
             if sync and dt is not None and abs(dt) > 0.5:
                 res["notes"].append(f"{cam_name} 与 {lname} 时间差 {dt:+.1f} ms，已按自车位姿补偿")
             pc = transform_points(T, pts[:, :3])
-            uv, z, valid = cam.project(pc, near)
-            res["stats"][lname] = {"total": int(len(pts)), "in_view": int(valid.sum())}
+            clip_near = max(0.1, ps.near)
+            uv, z, valid = cam.project(pc, near=clip_near)
+            behind = z <= 0.0 if cam.model != "fisheye" else np.zeros(len(z), dtype=bool)
+            too_near = ~behind & (z <= clip_near)
+            too_far = ~behind & ~too_near & (ps.max_depth > 0) & (z > ps.max_depth)
+            lf["behind"] += int(behind.sum())
+            lf["near"] += int(too_near.sum())
+            lf["far"] += int(too_far.sum())
+            eligible = ~behind & ~too_near & ~too_far
+            ego = np.zeros(len(z), dtype=bool)
+            if ps.ego_filter:
+                # 车身上的自车点只会盖住镜头/车盖。只过滤一个保守的框，不用图像启发式，不删真实障碍物。
+                root = timing.root(lname)
+                if root == "ego":
+                    ego_pts = transform_points(timing.g.get("ego", lname), pts[:, :3])
+                    ego = eligible & (np.abs(ego_pts[:, 0]) < 4.0) & (np.abs(ego_pts[:, 1]) < 1.8) & (ego_pts[:, 2] > -1.2) & (ego_pts[:, 2] < 2.8)
+            lf["ego"] += int(ego.sum())
+            valid &= eligible & ~ego
+            lf["outside"] += int((eligible & ~ego & ~valid).sum())
+            lf["in_view"] += int(valid.sum())
+            res["stats"][lname] = {"total": int(len(pts)) + lf["nonfinite"], "finite": int(len(pts)),
+                                   "in_view": int(valid.sum()), "filters": dict(lf)}
+            for k in filt:
+                filt[k] += lf[k]
             if color_by == "depth":
                 val = z
             elif color_by == "intensity":
@@ -300,9 +388,11 @@ def overlay(ds, frame, cam_name: str, *, lidars: bool = True, annotations: bool 
         res["notes" if us else "warnings"].extend(missing)
         if us:
             u, v, z, val = (np.concatenate(x) for x in (us, vs, zs, vals))
+            filt["in_view"] = len(u)
             if len(u) > max_points:
                 keep = np.sort(np.random.default_rng(0).choice(len(u), max_points, replace=False))
                 u, v, z, val = u[keep], v[keep], z[keep], val[keep]
+            filt["sampled"] = len(u)
             if len(val):
                 vmin, vmax = (float(x) for x in np.percentile(val, [2, 98]))
                 if color_by == "depth":
@@ -312,11 +402,14 @@ def overlay(ds, frame, cam_name: str, *, lidars: bool = True, annotations: bool 
             else:
                 vmin, vmax = 0.0, 1.0
             res["points"] = {"u": u, "v": v, "depth": z, "value": val, "vmin": vmin, "vmax": vmax,
-                             "color_by": color_by}
+                             "color_by": color_by, "filters": filt, "max_points": max_points}
+            res["point_style"] = ps.public()
     if annotations:
         if allow_3d:
             for i, a in enumerate(frame.annotations):
                 if a.kind in KINDS_2D:
+                    continue
+                if not len(a.points):
                     continue
                 try:
                     P = transform_points(timing.T(cam_name, a.frame), a.points)
@@ -325,15 +418,15 @@ def overlay(ds, frame, cam_name: str, *, lidars: bool = True, annotations: bool 
                     continue
                 item = _item(a, cats)
                 if a.kind == "points":
-                    uv, _, valid = cam.project(P, near)
+                    uv, _, valid = cam.project(P, near=annotation_near)
                     if not valid.any():
                         continue
                     item["points"] = uv[valid]
                 else:
                     if a.kind == "box3d":
-                        lines = [r for e in a.edges for r in project_polyline(cam, P[list(e)], near=near)]
+                        lines = [r for e in a.edges for r in project_polyline(cam, P[list(e)], near=annotation_near)]
                     else:
-                        lines = project_polyline(cam, P, closed=a.kind == "polygon", near=near)
+                        lines = project_polyline(cam, P, closed=a.kind == "polygon", near=annotation_near)
                     if not lines:
                         continue
                     item["lines"] = lines
@@ -350,15 +443,18 @@ def overlay(ds, frame, cam_name: str, *, lidars: bool = True, annotations: bool 
     return res
 
 
-def overlay_to_json(ov: dict) -> dict:
+def overlay_to_json(ov: dict, *, include_points: bool = True) -> dict:
     out = {k: v for k, v in ov.items() if k not in ("points", "annotations")}
     p = ov["points"]
-    if p is not None:
-        out["points"] = {"u": np.round(p["u"], 1).tolist(), "v": np.round(p["v"], 1).tolist(),
-                         "depth": np.round(p["depth"], 2).tolist(), "value": np.round(p["value"], 3).tolist(),
-                         "vmin": p["vmin"], "vmax": p["vmax"], "color_by": p["color_by"]}
-    else:
+    if p is None:
         out["points"] = None
+    else:
+        summary = {"has_points": True, "count": len(p["u"]), "vmin": p["vmin"], "vmax": p["vmax"],
+                   "color_by": p["color_by"], "filters": p.get("filters"), "max_points": p.get("max_points")}
+        if include_points:
+            summary.update({"u": np.round(p["u"], 1).tolist(), "v": np.round(p["v"], 1).tolist(),
+                            "depth": np.round(p["depth"], 2).tolist(), "value": np.round(p["value"], 3).tolist()})
+        out["points"] = summary
     anns = []
     for a in ov["annotations"]:
         b = {k: v for k, v in a.items() if k not in ("points", "lines")}
@@ -371,60 +467,50 @@ def overlay_to_json(ov: dict) -> dict:
     return out
 
 
-def point_colors(t: np.ndarray, tone: str = "soft") -> np.ndarray:
-    """soft：jet 往白色混 40%；vivid：原始 jet；mono：统一浅青色。"""
-    if tone == "mono":
-        return np.tile(np.array([[140, 235, 255]], np.uint8), (len(t), 1))
-    c = colormap(t)
-    if tone == "vivid":
-        return c
-    c = c.astype(np.float32)
-    return (c + (255 - c) * 0.4).astype(np.uint8)
-
-
-def _paint_points(arr: np.ndarray, u, v, colors, size: int, alpha: float = 1.0) -> None:
-    """把点画进图像。alpha<1 时与原图混合：先算出每个像素最终覆盖的颜色（远到近，近处覆盖远处），再一次混合，
-    避免同一像素被多个点重复叠加变成不透明。"""
-    h, w = arr.shape[:2]
-    ui = np.round(u).astype(int)
-    vi = np.round(v).astype(int)
-    cover = np.zeros((h, w), bool) if alpha < 1 else None
-    layer = arr.copy() if alpha < 1 else arr
-    r0 = -(size // 2)
-    for dy in range(r0, r0 + size):
-        for dx in range(r0, r0 + size):
-            x, y = ui + dx, vi + dy
-            m = (x >= 0) & (x < w) & (y >= 0) & (y < h)
-            layer[y[m], x[m]] = colors[m]
-            if cover is not None:
-                cover[y[m], x[m]] = True
-    if cover is not None:
-        a = float(np.clip(alpha, 0.0, 1.0))
-        arr[cover] = (arr[cover].astype(np.float32) * (1 - a) + layer[cover].astype(np.float32) * a).astype(np.uint8)
-
-
-def render_png(ds, frame, cam_name: str, point_size: int = 2, fmt: str = "JPEG", groups: set[str] | None = None,
-               alpha: float = 0.45, density: float = 0.5, tone: str = "soft", max_w: int | None = None,
-               **kw) -> bytes:
+def render_png(ds, frame, cam_name: str, point_size: int | None = None, fmt: str = "JPEG", groups: set[str] | None = None,
+               alpha: float | None = None, density: float | None = None, tone: str | None = None, max_w: int | None = None,
+               projection: dict | None = None, camera_matrix=None, **kw) -> bytes:
+    """出图：点云和屏幕上使用同一个 pixel_layer，屏幕与导出不会因实现不同而偏色或过密。"""
+    from .pointstyle import PointStyle
+    point_options = {k: v for k, v in kw.items() if k in PointStyle.__dataclass_fields__ and v is not None}
+    for key, value in {"point_size": point_size, "alpha": alpha, "density": density, "tone": tone}.items():
+        if value is not None:
+            point_options["size" if key == "point_size" else key] = value
+    style = kw.get("style")
+    if isinstance(style, PointStyle):
+        merged = style.kwargs()
+    else:
+        merged = dict(style or {})
+        if "point_size" in merged:
+            merged["size"] = merged.pop("point_size")
+    merged.update(point_options)
+    style = PointStyle(**merged)
+    non_point = {k: v for k, v in kw.items() if k not in PointStyle.__dataclass_fields__ and k != "style"}
+    if projection is not None:
+        non_point["projection"] = projection
+    if camera_matrix is not None:
+        non_point["camera_matrix"] = camera_matrix
     img = Image.open(io.BytesIO(ds.read_image(frame, cam_name))).convert("RGB")
+    ov = overlay(ds, frame, cam_name, style=style, **non_point)
     if max_w and img.width > max_w:
-        # 缩略图：按原图画的点缩小后会看不见，点按缩放比例的平方根放大
-        point_size = min(8, max(point_size, round(point_size * (img.width / max_w) ** 0.5)))
-    ov = overlay(ds, frame, cam_name, **kw)
+        target_w = min(img.width, max_w)
+        target_h = max(1, round(img.height * target_w / img.width))
+        img = img.resize((target_w, target_h), Image.BILINEAR)
+        if style.size > 0:
+            style.size = min(8, max(1, round(style.size * (target_w / ov["width"]) ** 0.5)))
+    # max_w 是调用方明确选择的尺寸；若仍超过安全预算，明确失败而不是再次静默缩小。
+    budget = (MAX_LAYER_PIXELS / (img.width * img.height)) ** 0.5
+    if budget < 1.0:
+        raise ValueError(f"输出尺寸 {img.width}x{img.height} 超过 {MAX_LAYER_PIXELS} 像素预算；请减小 max_w 或先缩小原图")
     ov["annotations"] = filter_groups(ov["annotations"], groups)
     sx, sy = img.width / ov["width"], img.height / ov["height"]
     arr = np.asarray(img).copy()
     p = ov["points"]
     if p is not None and len(p["u"]):
-        n = len(p["u"])
-        # 与前端同一个确定性抽样，下载的图和屏幕上看到的一致
-        sel = ((np.arange(n, dtype=np.uint64) * np.uint64(2654435761)) & np.uint64(0xFFFFFFFF)) % np.uint64(100) \
-            < np.uint64(round(float(np.clip(density, 0, 1)) * 100))
-        idx = np.nonzero(sel)[0]
-        order = idx[np.argsort(-p["depth"][idx])]
-        t = (p["value"][order] - p["vmin"]) / (p["vmax"] - p["vmin"])
-        _paint_points(arr, (p["u"][order] + 0.5) * sx - 0.5, (p["v"][order] + 0.5) * sy - 0.5, point_colors(t, tone),
-                      point_size, alpha)
+        layer = point_layer_from_overlay(ov, origin_scale=(sx, sy), output_size=(img.width, img.height), style=style)
+        if layer is not None:
+            base = Image.fromarray(arr).convert("RGBA")
+            arr = np.asarray(Image.alpha_composite(base, layer).convert("RGB"))
     img = Image.fromarray(arr)
     draw = ImageDraw.Draw(img)
     def px(x, y):
@@ -444,8 +530,6 @@ def render_png(ds, frame, cam_name: str, point_size: int = 2, fmt: str = "JPEG",
         if anchor is not None and a["label"]:
             u, v = px(*anchor)
             draw.text((u + 3, v - 12), a["label"], fill=a["color"])
-    if max_w and img.width > max_w:
-        img = img.resize((max_w, max(1, round(img.height * max_w / img.width))), Image.BILINEAR)
     buf = io.BytesIO()
     if fmt.upper() == "JPEG":
         img.save(buf, fmt, quality=90)

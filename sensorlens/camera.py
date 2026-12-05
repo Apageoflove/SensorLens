@@ -17,8 +17,8 @@ OPENCV_R_SCAN = 5.0
 
 @dataclass
 class Camera:
-    width: int
-    height: int
+    width: int | None
+    height: int | None
     K: np.ndarray
     model: str = "pinhole"
     dist: np.ndarray = field(default_factory=lambda: np.zeros(0))
@@ -38,6 +38,10 @@ class Camera:
             if np.allclose(self.T_pre, np.eye(4), atol=1e-12):
                 self.T_pre = None
         self._valid_limit = self._monotonic_limit()
+
+    def at_size(self, width: int, height: int) -> "Camera":
+        """内参对应的分辨率未知时，用实际图片尺寸补齐投影边界，不修改 K。"""
+        return Camera(width, height, self.K, self.model, self.dist, self.T_pre, self.max_theta)
 
     def scaled(self, sx: float, sy: float, width: int, height: int) -> "Camera":
         """图像缩放后的相机（像素中心约定下 u' = (u + 0.5) * sx - 0.5）。"""
@@ -118,6 +122,8 @@ class Camera:
         可以超过 90°）、畸变单调且落在图像内（含 margin）。depth 对针孔类是 z，对鱼眼是到光心的距离。
         """
         pts = np.asarray(pts_cam, dtype=np.float64).reshape(-1, 3)
+        if self.width is None or self.height is None:
+            raise ValueError("相机分辨率未知，无法判断投影是否落在图像内；请补齐 width/height 或本地图片")
         if self.T_pre is not None:
             pts = pts @ self.T_pre[:3, :3].T + self.T_pre[:3, 3]
         finite = np.all(np.isfinite(pts), axis=1)

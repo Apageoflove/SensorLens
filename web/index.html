@@ -8,10 +8,11 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<aside id="side">
+<aside class="sidebar-shell" aria-label="数据与投影控制">
+<div id="side">
   <header class="brand">
     <img class="logo" src="/static/icon.png" alt="">
-    <span class="brand-name"><span class="wordmark">SensorLens</span><span class="brand-sub">感知透镜</span></span>
+    <h1 class="brand-name"><span class="wordmark">SensorLens</span><span class="brand-sub">感知透镜</span></h1>
   </header>
 
   <section id="secBatches">
@@ -48,7 +49,7 @@
       <p class="hint">原地读取，不复制文件，适合几十 GB 的数据。支持目录、单个 json、压缩包（zip 原地读取，7z / rar / tar.* 解压到会话目录），以及 nuScenes 数据根目录（含 v1.0-*）。</p>
     </div>
     <div class="row">
-      <label>格式</label>
+      <label for="adapter">格式</label>
       <select id="adapter"><option value="auto">自动识别</option></select>
     </div>
     <div class="btn-pair" id="uploadBtns">
@@ -58,16 +59,31 @@
     <button id="btnLocal" class="primary" hidden>打开</button>
     <div id="progress" class="muted"></div>
     <div id="dataInfo"></div>
+    <details id="conversionTools">
+      <summary>格式转换配置</summary>
+      <p class="hint">把字段映射保存成可复用配置，再下载转换脚本。导入文件必须是完整配置（含 name、adapter），不是裸适配器。配置不参与自动识别，也不会修改源数据；生成的脚本运行时需要可导入 SensorLens。</p>
+      <div class="row"><label for="profileName">名称</label><input id="profileName" placeholder="my_format" maxlength="120" spellcheck="false"></div>
+      <div class="row"><label for="profileDescription">说明</label><input id="profileDescription" placeholder="可选" maxlength="1000" spellcheck="false"></div>
+      <div class="row" id="profileInferredRow" hidden><label for="profileInferred">识别结果</label><select id="profileInferred"></select></div>
+      <div class="btn-pair">
+        <button id="btnSaveInferred" type="button" disabled>保存当前识别结果</button>
+        <button id="btnSaveProfile" type="button" disabled>保存所选配置</button>
+      </div>
+      <label class="link-file">选择转换配置 JSON<input id="profileFile" type="file" accept=".json,application/json"></label>
+      <div id="profileInfo" class="muted"></div>
+      <div id="profileList" class="muted">加载中…</div>
+    </details>
   </section>
 
   <section id="secFrames" class="needs-data">
     <h2>帧与相机<span class="sum" id="sumFrame"></span></h2>
     <div class="row nav">
       <button id="prev" class="icon" title="上一帧（←）"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
-      <select id="frame"></select>
+      <label for="frame" class="sr-only">帧</label>
+      <select id="frame" aria-label="帧"></select>
       <button id="next" class="icon" title="下一帧（→）"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
     </div>
-    <div class="row"><label>相机</label><select id="camera"></select></div>
+    <div class="row"><label for="camera">相机</label><select id="camera"></select></div>
   </section>
 
   <section id="secLayers" class="needs-data">
@@ -85,16 +101,28 @@
     <div id="cats"><span class="muted">加载数据后显示</span></div>
 
     <h3>点云</h3>
-    <div class="row"><label>着色</label>
+    <div class="row"><label for="colorBy">着色</label>
       <select id="colorBy"><option value="depth">深度</option><option value="intensity">强度</option><option value="height">高度</option></select>
     </div>
-    <div class="row" title="原图像素"><label>点大小</label><input id="ptSize" type="range" min="1" max="8" value="2"><output for="ptSize"></output></div>
-    <div class="row"><label>不透明度</label><input id="ptAlpha" type="range" min="5" max="100" value="45"><output for="ptAlpha"></output></div>
-    <div class="row" title="只画一部分点，近处密集的地面点不再糊住画面"><label>密度</label><input id="ptDensity" type="range" min="5" max="100" value="50"><output for="ptDensity"></output></div>
-    <div class="row"><label>色调</label>
+    <div class="row" title="0 = 按显示分辨率自动选择"><label for="ptSize">点大小</label><input id="ptSize" aria-label="点大小（0 为自动）" type="range" min="0" max="8" value="0"><output for="ptSize"></output></div>
+    <div class="row"><label for="ptAlpha">不透明度</label><input id="ptAlpha" type="range" min="5" max="100" value="68"><output for="ptAlpha"></output></div>
+    <div class="row" title="先保留每个像素的最近点，再确定性抽稀"><label for="ptDensity">密度</label><input id="ptDensity" type="range" min="5" max="100" value="30"><output for="ptDensity"></output></div>
+    <div class="row"><label for="ptCmap">色表</label>
+      <select id="ptCmap"><option value="turbo">Turbo</option><option value="viridis">Viridis</option><option value="gray">灰度</option></select>
+    </div>
+    <div class="row"><label for="depthScale">深度映射</label>
+      <select id="depthScale"><option value="sqrt">平方根</option><option value="linear">线性</option><option value="log">对数</option></select>
+    </div>
+    <div class="row"><label for="ptTone">色调</label>
       <select id="ptTone"><option value="soft">柔和</option><option value="vivid">鲜艳</option><option value="mono">单色</option></select>
     </div>
-    <div class="row"><label>最大深度</label><input id="maxDepth" type="number" min="1" max="500" value="200"><span class="unit">m</span></div>
+    <div class="row depth-range"><span class="range-label">近裁 / 远裁</span>
+      <label class="sr-only" for="minDepth">近裁（米）</label><input id="minDepth" aria-label="近裁（米）" type="number" min="0" max="100" step="0.1" value="0.8"><span class="unit">m</span>
+      <label class="sr-only" for="maxDepth">远裁（米，小于等于 0 表示不限）</label><input id="maxDepth" aria-label="远裁（米，小于等于 0 表示不限）" type="number" min="-2000" max="2000" step="1" value="120"><span class="unit">m</span>
+    </div>
+    <label class="chk" title="只去掉保守自车框内的点，避免车盖和近处噪声盖住画面"><input id="egoFilter" type="checkbox" checked><span>过滤自车点</span></label>
+    <label class="chk" title="每个像素保留最近点；关闭后保留最远点，用于检查遮挡"><input id="zbuffer" type="checkbox" checked><span>近处覆盖远处</span></label>
+    <button id="btnPointReset" class="mini" type="button">恢复点云默认</button>
   </section>
 
   <section id="secTools" class="needs-data">
@@ -104,9 +132,31 @@
     <button id="btnCheck">检查当前相机</button>
     <div class="row">
       <button id="btnBatch">批量检查前</button>
-      <input id="batchN" type="number" min="1" max="5000" value="50"><span class="unit">帧</span>
+      <input id="batchN" aria-label="批量检查帧数" type="number" min="1" max="5000" value="50"><span class="unit">帧</span>
     </div>
     <a id="lnkRender" class="btn link" target="_blank">下载当前渲染图</a>
+    <button id="btnDiagnose">诊断当前投影</button>
+    <details id="manualTools">
+      <summary>手动修正与 PnP（先预览，再确认）</summary>
+      <p class="hint">先预览并检查，确认后才会持久化并沿用到同标定批次。未保存的预览不用于下载渲染图或批量导出。</p>
+      <p class="hint">修正会同时作用于点云和 3D 标注。旋转和平移可叠加；“确认”后按标定指纹沿用到同标定批次。</p>
+      <div class="row"><label for="corrLidar">雷达</label><select id="corrLidar"></select></div>
+      <div class="btn-pair">
+        <button id="btnPickCorr" type="button">点选 3D 对应点</button>
+        <button id="btnSolvePnp" type="button" disabled>求解 PnP</button>
+      </div>
+      <div class="row"><label for="manualFrame">修正参考系</label><select id="manualFrame"><option value="camera">相机光学系</option><option value="parent">相机父系</option></select></div>
+      <div class="corr-grid">
+        <label>旋转 X°<input id="deltaX" type="number" min="-15" max="15" step="0.05" value="0"></label>
+        <label>旋转 Y°<input id="deltaY" type="number" min="-15" max="15" step="0.05" value="0"></label>
+        <label>旋转 Z°<input id="deltaZ" type="number" min="-15" max="15" step="0.05" value="0"></label>
+        <label>平移 X m<input id="deltaMX" type="number" min="-10" max="10" step="0.01" value="0"></label>
+        <label>平移 Y m<input id="deltaMY" type="number" min="-10" max="10" step="0.01" value="0"></label>
+        <label>平移 Z m<input id="deltaMZ" type="number" min="-10" max="10" step="0.01" value="0"></label>
+      </div>
+      <div class="btn-pair"><button id="btnPreview" class="primary" type="button">预览修正</button><button id="btnResetPreview" type="button">恢复显示</button></div>
+      <div id="corrInfo" class="muted"></div>
+    </details>
   </section>
 
   <section id="secExport" class="needs-data">
@@ -115,14 +165,14 @@
       <input id="exportDir" placeholder="导出到的文件夹（完整路径）" spellcheck="false">
       <button id="btnExportBrowse" hidden>浏览</button>
     </div>
-    <div class="row"><label>范围</label>
+    <div class="row"><label for="exportScope">范围</label>
       <select id="exportScope"><option value="frame">当前帧</option><option value="seq">当前序列</option><option value="all">全部帧</option><option value="custom">自定义帧</option></select>
     </div>
-    <div class="row" id="exportCustomRow" hidden><label>帧</label><input id="exportFrames" placeholder="0-99,120"></div>
+    <div class="row" id="exportCustomRow" hidden><label for="exportFrames">帧</label><input id="exportFrames" placeholder="0-99,120"></div>
     <label class="chk"><input id="expCam" type="checkbox" checked><span>每个相机的投影图</span></label>
     <label class="chk"><input id="expGrid" type="checkbox" checked><span>环视拼图</span></label>
     <label class="chk"><input id="expBev" type="checkbox" checked><span>BEV 俯视图</span></label>
-    <p class="hint">样式与当前显示设置一致。文件夹里还会写 report.json / report.csv，列出每张图的标定校验结论和跳过原因。</p>
+    <p class="hint">样式与当前显示设置一致。未保存的手动预览不会导出；请先确认修正或恢复显示。文件夹里还会写 report.json / report.csv，列出每张图的标定校验结论和跳过原因。</p>
     <div class="btn-pair">
       <button id="btnExport" class="primary">导出</button>
       <button id="btnExportCancel" disabled>取消</button>
@@ -132,25 +182,27 @@
 
   <section id="secBev" class="needs-data">
     <h2>BEV、3D 与点云拼接</h2>
-    <div class="row"><label>帧</label><input id="bevFrames" value="0" placeholder="0-9,15"></div>
-    <div class="row"><label>坐标系</label>
+    <div class="row"><label for="bevFrames">帧</label><input id="bevFrames" value="0" placeholder="0-9,15"></div>
+    <div class="row"><label for="bevTarget">坐标系</label>
       <select id="bevTarget"><option value="ego">首帧自车系</option><option value="world">世界系</option></select>
     </div>
-    <div class="row"><label>范围</label><input id="bevRange" type="number" value="60" min="5" max="500"><span class="unit">m</span></div>
-    <div class="row"><label>体素</label><input id="bevVoxel" type="number" value="0.05" step="0.01" min="0"><span class="unit">m</span></div>
+    <div class="row"><label for="bevRange">范围</label><input id="bevRange" type="number" value="60" min="5" max="500"><span class="unit">m</span></div>
+    <div class="row"><label for="bevVoxel">体素</label><input id="bevVoxel" type="number" value="0.05" step="0.01" min="0"><span class="unit">m</span></div>
     <div class="btn-pair">
       <button id="btnBev">生成 BEV</button>
       <button id="btn3d">3D 视图</button>
     </div>
-    <div class="row"><label>3D 着色</label>
+    <div class="row"><label for="color3d">3D 着色</label>
       <select id="color3d"><option value="height">高度</option><option value="intensity">强度</option></select></div>
-    <div class="row"><label>3D 点大小</label><input id="size3d" type="range" min="1" max="6" value="2"><output for="size3d"></output></div>
+    <div class="row"><label for="size3d">3D 点大小</label><input id="size3d" type="range" min="1" max="6" value="2"><output for="size3d"></output></div>
     <a id="lnkPly" class="btn link" href="#">下载拼接点云 .ply</a>
   </section>
+</div>
+<div id="sideResizer" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="220" aria-valuemax="640" aria-valuenow="292" tabindex="0" title="拖动或按左右方向键调整侧栏宽度，双击恢复默认"></div>
 </aside>
-<div id="sideResizer" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>
 
 <main>
+  <h1 class="sr-only mobile-brand">SensorLens 感知透镜</h1>
   <nav id="tabs">
     <button id="sideToggle" class="icon" title="收起 / 展开侧栏"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
     <div class="seg">
@@ -195,7 +247,7 @@
   </div>
   <div id="drawer">
     <div class="drawer-head"><span>输出</span><button id="drawerToggle" class="icon" title="收起 / 展开"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></button></div>
-    <div id="panel"></div>
+    <div id="panel" tabindex="0" role="region" aria-label="投影与检查输出"></div>
   </div>
   <footer id="statusbar">
     <span id="status" class="muted"></span>

@@ -1,8 +1,9 @@
 "use strict";
 const $ = (s) => document.querySelector(s);
-const S = { sid: null, frames: [], idx: 0, cam: null, ov: null, img: null, bins: [], cats: [],
-            hidden: new Set(), source: null, zoom: 1, panX: 0, panY: 0, reqId: 0, scene: null, v3d: null };
-const NBINS = 48;
+const S = { sid: null, frames: [], idx: 0, cam: null, ov: null, img: null, pointLayer: null, pointKey: "", ptReqId: 0,
+            ptTimer: 0, cats: [], hidden: new Set(), source: null, zoom: 1, panX: 0, panY: 0, reqId: 0, scene: null, v3d: null,
+           manualDelta: null, manualMatrix: null, manualPreview: false, picking: false, correspondences: [], pnp: null,
+           inferredProfiles: [], selectedProfile: null, profileMode: "inferred" };
 const canvas = $("#canvas");
 const ctx = canvas.getContext("2d");
 
@@ -19,18 +20,61 @@ async function api(url, opts) {
   }
   return r;
 }
-function jet(t) {
-  t = Math.min(1, Math.max(0, t));
-  const c = (x) => Math.round(255 * Math.min(1, Math.max(0, 1.5 - Math.abs(4 * t - x))));
-  return `rgb(${c(3)},${c(2)},${c(1)})`;
+function pointSettings() {
+  return { point_size: +$("#ptSize").value, alpha: +$("#ptAlpha").value / 100,
+           density: +$("#ptDensity").value / 100, tone: $("#ptTone").value, cmap: $("#ptCmap").value,
+           depth_scale: $("#depthScale").value, near: +$("#minDepth").value || 0,
+           max_depth: +$("#maxDepth").value || 0, ego_filter: $("#egoFilter").checked,
+           zbuffer: $("#zbuffer").checked };
 }
-const JET = Array.from({ length: NBINS }, (_, i) => jet(i / (NBINS - 1)));
-// 柔和：jet 往白色混 40%，颜色浅、不刺眼；单色：统一浅青色，只看点的位置
-const SOFT = JET.map((c) => { const [r, g, b] = c.match(/\d+/g).map(Number); const m = (x) => Math.round(x + (255 - x) * 0.4); return `rgb(${m(r)},${m(g)},${m(b)})`; });
-const MONO = Array(NBINS).fill("rgb(140,235,255)");
-const palette = () => ({ vivid: JET, mono: MONO }[$("#ptTone").value] || SOFT);
-// 按点序号做确定性抽样，拖动滑块时点不会闪烁跳动
-const keep = (i, d) => d >= 100 || ((i * 2654435761) >>> 0) % 100 < d;
+function applyPreview(q) {
+  if (!S.manualPreview) return q;
+  if (S.manualDelta) q.set("manual_delta", JSON.stringify(S.manualDelta));
+  else if (S.manualMatrix) q.set("camera_matrix", JSON.stringify(S.manualMatrix));
+  return q;
+}
+function renderQuery() {
+  const q = new URLSearchParams({ color_by: $("#colorBy").value, lidar: $("#showPts").checked, ann: $("#showAnn").checked,
+    sync: $("#sync").checked, ...pointSettings() });
+  return applyPreview(q);
+}
+function schedulePoints() {
+  clearTimeout(S.ptTimer);
+  S.ptTimer = setTimeout(loadPointLayer, 180);
+}
+function releasePoints() {
+  if (S.pointLayer && S.pointLayer.src) URL.revokeObjectURL(S.pointLayer.src);
+  S.pointLayer = null; S.pointKey = "";
+}
+function pointStyleHeader(response) {
+  try { return JSON.parse(decodeURIComponent(response.headers.get("X-Point-Style") || "null")); }
+  catch (_) { return null; }
+}
+function loadPointLayer() {
+  if (!S.ov || !S.img || !S.ov.points?.has_points || !$("#showPts").checked) {
+    releasePoints(); draw(); return;
+  }
+  const style = pointSettings();
+  const correction = [S.manualPreview && S.manualDelta, S.manualPreview && S.manualMatrix];
+  const key = JSON.stringify([S.sid, S.idx, S.cam, style, $("#colorBy").value, $("#sync").checked, correction]);
+  if (key === S.pointKey && S.pointLayer?.complete) return;
+  const id = ++S.ptReqId;
+  const q = new URLSearchParams({ ...style, color_by: $("#colorBy").value, sync: $("#sync").checked });
+  applyPreview(q);
+  api(`/api/sessions/${S.sid}/frames/${S.idx}/point_layer/${encodeURIComponent(S.cam)}?${q}`)
+    .then(async (r) => {
+      if (id !== S.ptReqId) return;
+      const styleInfo = pointStyleHeader(r);
+      if (r.status === 204) { releasePoints(); S.pointKey = key; buildBins(styleInfo); draw(); return; }
+      const blob = await r.blob(), url = URL.createObjectURL(blob), im = new Image();
+      im.onload = () => {
+        if (id !== S.ptReqId) { URL.revokeObjectURL(url); return; }
+        releasePoints(); S.pointLayer = im; S.pointKey = key; buildBins(styleInfo); draw();
+      };
+      im.onerror = () => { URL.revokeObjectURL(url); status("点云图层解码失败", "err"); };
+      im.src = url;
+    }).catch((e) => { if (id === S.ptReqId) status("点云图层失败: " + e.message, "err"); });
+}
 const catTitle = (g) => (S.cats.find((c) => c.name === g) || {}).title || g;
 
 // ---------------- 上传 ----------------
@@ -172,6 +216,11 @@ function sessionInfo(s) {
   }
   if (ii.image_only) out.push(`<span class="warn">没有可用的 JSON，按图片浏览（无标定、无标注）</span>`);
   if (ii.ignored_files?.count) out.push(`忽略无关文件 ${ii.ignored_files.count} 个（${mb(ii.ignored_files.bytes)}）`);
+  if (ii.scan_warnings?.length) {
+    out.push(`<details class="infer"><summary>识别提示 ${ii.scan_warnings.length} 条（已保留相应数据）</summary>` +
+      ii.scan_warnings.slice(0, 100).map(([file, note]) => `<div><b>${esc(file)}</b>：${esc(note)}</div>`).join("") +
+      (ii.scan_warnings.length > 100 ? `<div class="muted">只列前 100 条，完整信息在会话索引中</div>` : "") + `</details>`);
+  }
   if (ii.missing_images) {
     out.push(`<span class="warn">${ii.missing_images.frames} 帧找不到部分相机的图片，例如 ${esc(ii.missing_images.examples.slice(0, 2)
       .map(([f, c]) => `${f}: ${c.join("/")}`).join("；"))}</span>`);
@@ -194,7 +243,9 @@ function sessionInfo(s) {
 
 function onSession(s, keepView = false) {
   const prevIdx = S.idx, prevCam = S.cam;
-  S.sid = s.session_id; S.frames = s.frames; S.cats = s.categories || []; S.source = s.source || null;
+  resetCorrection();
+  S.sid = s.session_id; S.frames = s.frames; S.cats = s.categories || []; S.source = s.source || null; S.sessionInfo = s;
+  fillInferredProfiles();
   history.replaceState(null, "", "?s=" + S.sid);
   S.batchName = s.name || "";
   document.title = s.name ? `${s.name} - SensorLens` : "SensorLens";
@@ -241,6 +292,7 @@ function onSession(s, keepView = false) {
 // ---------------- 帧 / 相机 ----------------
 function selectFrame(i, fit = false) {
   if (i < 0 || i >= S.frames.length) return;
+  resetCorrection();
   S.idx = i; $("#frame").value = i;
   $("#sumFrame").textContent = `${i + 1} / ${S.frames.length}`;
   const f = S.frames[i];
@@ -263,14 +315,46 @@ function groupsParam() {
 
 function updateRenderLink() {
   if (!S.sid || !S.cam) return;
-  const q = new URLSearchParams({ color_by: $("#colorBy").value, lidar: $("#showPts").checked, ann: $("#showAnn").checked,
-                                  sync: $("#sync").checked, point_size: $("#ptSize").value,
-                                  alpha: +$("#ptAlpha").value / 100, density: +$("#ptDensity").value / 100, tone: $("#ptTone").value });
-  $("#lnkRender").href = `/api/sessions/${S.sid}/frames/${S.idx}/render/${encodeURIComponent(S.cam)}?${q}${groupsParam()}`;
+  const link = $("#lnkRender");
+  link.classList.toggle("disabled", S.manualPreview);
+  link.setAttribute("aria-disabled", String(S.manualPreview));
+  if (S.manualPreview) {
+    link.removeAttribute("href");
+    link.title = "手动修正尚未保存；请先确认或恢复显示再下载";
+    return;
+  }
+  link.title = "下载当前渲染图";
+  const q = renderQuery();
+  link.href = `/api/sessions/${S.sid}/frames/${S.idx}/render/${encodeURIComponent(S.cam)}?${q}${groupsParam()}`;
+}
+function clearCorrectionPreview() {
+  S.manualPreview = false; S.manualDelta = null; S.manualMatrix = null; S.picking = false; S.correspondences = []; S.pnp = null;
+  S.reqId++; S.ptReqId++; releasePoints(); updateRenderLink();
+  canvas.style.cursor = ""; $("#corrInfo").textContent = ""; $("#btnSolvePnp").disabled = true;
+  $("#btnPickCorr").textContent = "点选 3D 对应点"; setManualInputs(null);
+}
+function clearCorrespondences() {
+  S.reqId++; S.ptReqId++;
+  S.picking = false; S.correspondences = []; S.pnp = null;
+  canvas.style.cursor = ""; $("#corrInfo").textContent = ""; $("#btnSolvePnp").disabled = true;
+  $("#btnPickCorr").disabled = !S.frames[S.idx]?.lidars?.length || !S.ov;
+  $("#btnPickCorr").textContent = "点选 3D 对应点";
+}
+function resetCorrection() { clearCorrectionPreview(); }
+function syncCorrectionLidars() {
+  const names = S.frames[S.idx]?.lidars || [], prev = $("#corrLidar").value;
+  $("#corrLidar").innerHTML = names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
+  $("#corrLidar").value = names.includes(prev) ? prev : (names[0] || "");
+  $("#corrLidar").closest(".row").hidden = !names.length;
+  $("#btnPickCorr").disabled = !names.length || !S.ov;
+}
+function changeCamera(cam, fit = true) {
+  if (!cam || !S.frames[S.idx]?.cameras.includes(cam)) return;
+  S.cam = cam; $("#camera").value = cam; resetCorrection(); loadView(fit);
 }
 
 function clearView(msg) {
-  S.ov = null; S.img = null;
+  S.ov = null; S.img = null; releasePoints();
   $("#lnkRender").removeAttribute("href");
   $("#legend").innerHTML = "";
   $("#empty").hidden = false;
@@ -280,11 +364,15 @@ function clearView(msg) {
 
 async function loadView(fit) {
   const id = ++S.reqId;
+  $("#btnDiagnose").disabled = false; // 帧/相机/同步变化使旧诊断失效，新视图必须可重新诊断
   if (!S.cam) { clearView("该帧没有相机"); return; }
+  S.picking = false; canvas.style.cursor = ""; $("#btnPickCorr").textContent = "点选 3D 对应点";
+  S.ptReqId++; releasePoints(); updateRenderLink();
   const base = `/api/sessions/${S.sid}/frames/${S.idx}`;
   const cam = encodeURIComponent(S.cam);
-  const q = new URLSearchParams({ color_by: $("#colorBy").value, lidar: true, ann: true, sync: $("#sync").checked });
-  updateRenderLink();
+  const q = new URLSearchParams({ color_by: $("#colorBy").value, lidar: true, ann: true, sync: $("#sync").checked,
+    include_points: false, ...pointSettings() });
+  applyPreview(q);
   status("加载中…");
   try {
     const [ov, img] = await Promise.all([
@@ -297,13 +385,15 @@ async function loadView(fit) {
       }),
     ]);
     if (id !== S.reqId) return;
-    S.ov = ov; S.img = img;
-    buildBins();
-    buildCats(ov.groups || []);
+    S.ov = ov; S.img = img; S.ptReqId++; releasePoints();
+    syncCorrectionLidars(); buildCats(ov.groups || []);
     $("#empty").hidden = true;
     // 相机页隐藏时画布尺寸为 0，此时适配会得到极小的缩放；推迟到切回相机页再适配
     if (fit || S.needsFit) { if ($("#viewCam").hidden) S.needsFit = true; else { S.needsFit = false; fitView(); } }
     draw();
+    updateRenderLink();
+    loadPointLayer();
+    buildBins();
     const st = Object.entries(ov.stats || {}).map(([k, v]) => `${k}: ${v.in_view}/${v.total} 点在视野内`).join("，");
     const sizeWarn = (img.naturalWidth !== ov.width || img.naturalHeight !== ov.height)
       ? `；图片 ${img.naturalWidth}x${img.naturalHeight} 与内参 ${ov.width}x${ov.height} 不一致，已按比例缩放` : "";
@@ -331,8 +421,8 @@ const CALIB_CLASS = { verified: "ok", unverified: "uncertain", suspect: "suspect
 function decisionButtons(c, cam, seq) {
   const d = c.decision, b = (act, txt, tip) => `<button class="mini" data-act="${act}" data-cam="${esc(cam)}" data-seq="${esc(seq ?? S.frames[S.idx].sequence)}" title="${esc(tip)}">${txt}</button>`;
   const out = [];
-  if (c.status !== "confirmed") {
-    out.push(b("confirm", "投影正确，确认", "记住当前显示的投影（含自动修正）。同一套标定的其他批次自动沿用"));
+  if (c.status !== "confirmed" || c.preview) {
+    out.push(b("confirm", c.preview ? "确认本次预览" : "投影正确，确认", "记住当前显示的投影（含自动修正）。同一套标定的其他批次自动沿用"));
     if (c.corrected || c.refined) out.push(b("keep_original", "不要自动修正", "原始外参才是对的。同一套标定的其他批次也按原外参显示"));
     if (c.status === "suspect" && !c.show_anyway) out.push(b("show_anyway", "仍然显示 3D", "只在本批次生效，不写入标定库"));
   }
@@ -340,13 +430,24 @@ function decisionButtons(c, cam, seq) {
                                           : b("clear", "撤销", "撤销你在本批次的决定"));
   return out.length ? `<div class="decide">${out.join("")}</div>` : "";
 }
+function currentPreviewBody() {
+  if (!S.manualPreview) return {};
+  if (S.manualMatrix) return { camera_matrix: S.manualMatrix };
+  return S.manualDelta ? { manual_delta: S.manualDelta } : {};
+}
 function bindDecisions(root, after) {
   for (const btn of root.querySelectorAll(".decide button")) {
     btn.onclick = async () => {
       btn.disabled = true;
+      const context = [S.sid, S.idx, S.cam], request = S.reqId;
       try {
+        const isPreview = btn.dataset.act === "confirm" && S.manualPreview && (S.manualDelta || S.manualMatrix) &&
+          btn.dataset.cam === S.cam && btn.dataset.seq === S.frames[S.idx].sequence;
         await jpost(`/api/sessions/${S.sid}/calib/${encodeURIComponent(btn.dataset.cam)}`, "POST",
-                    { action: btn.dataset.act, sequence: btn.dataset.seq, sync: $("#sync").checked });
+                    { action: btn.dataset.act, sequence: btn.dataset.seq, sync: $("#sync").checked,
+                      ...(isPreview ? currentPreviewBody() : {}) });
+        if (request !== S.reqId || context.join("|") !== [S.sid, S.idx, S.cam].join("|")) return;
+        if (isPreview) resetCorrection();
         status({ confirm: "已确认，以后同一套标定自动沿用", keep_original: "已记住：按原始外参显示", show_anyway: "本批次仍显示 3D 投影",
                  clear: "已撤销", auto: "本批次改为自动判断" }[btn.dataset.act] || "已保存", "ok");
         loadBatches();
@@ -366,11 +467,106 @@ async function showCalibAll() {
     const cnt = {}; r.cameras.forEach((c) => { cnt[c.title] = (cnt[c.title] || 0) + 1; });
     $("#panel").innerHTML = `<p>序列 ${esc(seq || "(默认)")} 共 ${r.cameras.length} 台相机：${Object.entries(cnt).map(([k, v]) => `${esc(k)} ${v}`).join("，")}。
       点相机名查看投影，确认后会记住。</p><table class="calibtbl"><tr><th>相机</th><th>结论</th><th>说明</th><th>操作</th></tr>${rows}</table>`;
-    for (const a of document.querySelectorAll("#panel .goCam")) a.onclick = (e) => { e.preventDefault(); S.cam = a.dataset.c; $("#camera").value = a.dataset.c; showTab("cam"); loadView(true); };
+    for (const a of document.querySelectorAll("#panel .goCam")) a.onclick = (e) => { e.preventDefault(); changeCamera(a.dataset.c); showTab("cam"); };
     bindDecisions($("#panel"), showCalibAll);
     status("整批相机结论已更新");
   } catch (e) { status("获取失败: " + e.message, "err"); }
 }
+
+// ---------------- 投影诊断与手动修正 ----------------
+function manualInputs() {
+  return { delta_deg: ["#deltaX", "#deltaY", "#deltaZ"].map((s) => +$(s).value),
+           delta_m: ["#deltaMX", "#deltaMY", "#deltaMZ"].map((s) => +$(s).value), frame: $("#manualFrame").value };
+}
+function setManualInputs(d) {
+  for (const [i, s] of ["#deltaX", "#deltaY", "#deltaZ"].entries()) $(s).value = d?.delta_deg?.[i] ?? 0;
+  for (const [i, s] of ["#deltaMX", "#deltaMY", "#deltaMZ"].entries()) $(s).value = d?.delta_m?.[i] ?? 0;
+  $("#manualFrame").value = d?.frame || "camera";
+}
+function previewCorrection() {
+  const d = manualInputs();
+  if (!d.delta_deg.some((x) => x !== 0) && !d.delta_m.some((x) => x !== 0)) {
+    clearCorrectionPreview(); loadView(false); status("修正量为零，已恢复", "warn"); return;
+  }
+  clearCorrespondences();
+  S.manualDelta = d; S.manualMatrix = null; S.manualPreview = true;
+  $("#corrInfo").textContent = `预览：旋转 ${d.delta_deg.join(", ")}°，平移 ${d.delta_m.join(", ")} m（${d.frame}）。尚未保存。`;
+  S.ptReqId++; releasePoints(); loadView(false);
+}
+$("#btnPreview").onclick = previewCorrection;
+$("#btnResetPreview").onclick = () => { setManualInputs(null); clearCorrectionPreview(); loadView(false); };
+$("#btnPickCorr").onclick = async () => {
+  if (!S.ov) return;
+  if (!S.picking && S.manualPreview) {
+    clearCorrectionPreview();
+    status("正在恢复基准投影…", "info");
+    await loadView(false);
+    if (!S.ov) return;
+    status("已恢复基准投影；请在基准投影上选取 PnP 对应点", "info");
+  }
+  S.picking = !S.picking; canvas.style.cursor = S.picking ? "crosshair" : "";
+  $("#btnPickCorr").textContent = S.picking ? "停止选点" : "点选 3D 对应点";
+  status(S.picking ? "在图像上点击与 3D 点对应的位置（至少 6 组）" : "已停止选点", S.picking ? "info" : "muted");
+};
+$("#btnSolvePnp").onclick = async () => {
+  const btn = $("#btnSolvePnp"), context = [S.sid, S.idx, S.cam], request = S.reqId;
+  const correspondences = S.correspondences.slice();
+  btn.disabled = true;
+  try {
+    const r = await (await jpost(`/api/sessions/${S.sid}/frames/${S.idx}/correction/pnp`, "POST",
+      { camera: S.cam, correspondences, sync: $("#sync").checked })).json();
+    if (request !== S.reqId || context.join("|") !== [S.sid, S.idx, S.cam].join("|")) return;
+    S.pnp = r; S.picking = false; canvas.style.cursor = ""; $("#btnPickCorr").textContent = "点选 3D 对应点";
+    const total = Number.isInteger(r.total) ? r.total : correspondences.length;
+    const inliers = Number.isInteger(r.inlier_count) ? r.inlier_count : 0;
+    const rms = r.rms_px == null || !Number.isFinite(r.rms_px) ? "无有效残差" : `${Number(r.rms_px).toFixed(2)} px`;
+    $("#corrInfo").textContent = `PnP：${inliers}/${total} 个内点，RMS ${rms}。${r.message || ""}`;
+    if (r.delta) {
+      S.manualDelta = r.delta; S.manualMatrix = null; S.manualPreview = true; setManualInputs(r.delta);
+      $("#corrInfo").textContent += " 已加载为预览，尚未保存。";
+    } else if (r.preview_type === "matrix" && r.converged && r.inlier_count >= 6 && r.T_parent_camera) {
+      S.manualMatrix = r.T_parent_camera; S.manualDelta = null; S.manualPreview = true;
+      setManualInputs(null);
+      $("#corrInfo").textContent += " 修正超出增量范围或无法用欧拉角精确表示，已加载为绝对相机矩阵预览，尚未保存。";
+    } else {
+      btn.disabled = true;
+      status("PnP 未产生可应用的修正；请检查对应点、残差和相机父系", "warn");
+      return;
+    }
+    S.ptReqId++; releasePoints(); loadView(false);
+    status("PnP 已求出修正；检查残差后可确认", "ok");
+  } catch (e) {
+    if (request === S.reqId) {
+      status("PnP 失败: " + e.message, "err"); btn.disabled = S.correspondences.length < 6;
+    }
+  }
+};
+$("#btnDiagnose").onclick = async () => {
+  const btn = $("#btnDiagnose"), context = [S.sid, S.idx, S.cam], request = S.reqId;
+  btn.disabled = true; status("诊断中…");
+  try {
+    const q = new URLSearchParams({ sync: $("#sync").checked });
+    applyPreview(q);
+    const r = await (await api(`/api/sessions/${S.sid}/frames/${S.idx}/diagnosis/${encodeURIComponent(S.cam)}?${q}`)).json();
+    if (request !== S.reqId || context.join("|") !== [S.sid, S.idx, S.cam].join("|")) return;
+    const st = { ok: "通过", missing: "缺失", warn: "注意", suspect: "疑似有误", uncertain: "证据不足", unknown: "无法检查" };
+    const checks = r.checks.map((c) => `<tr><td>${esc(c.name)}</td><td class="v-${c.status === "ok" ? "ok" : c.status === "suspect" ? "suspect" : "unknown"}">${esc(st[c.status] || c.status)}</td><td>${esc(c.detail)}</td></tr>`).join("");
+    const imageCheck = r.checks.find((c) => c.name === "图像证据");
+    const hyps = (imageCheck?.evidence?.hypotheses || []).map((h) => `<tr><td>${h.changes.length ? esc(h.changes.join("；")) : "当前约定"}</td><td>${h.score}</td><td>${h.match}</td><td>${h.prior}</td><td>${h.in_view}</td></tr>`).join("");
+    const causes = r.likely_causes.map((x) => `<li><b>${esc(x.summary)}</b><br><span class="muted">${esc(x.test)}</span></li>`).join("");
+    const tests = r.ordered_tests.map((x, i) => `<li><b>${i + 1}. ${esc(x.title)}</b><br><span class="muted">${esc(x.action)}</span></li>`).join("");
+    $("#panel").innerHTML = `<div class="diagnosis"><h3>投影诊断 · ${esc(r.frame_id)} / ${esc(r.camera)}</h3>
+      <p class="v-${r.summary.status === "suspect" ? "suspect" : "unknown"}">当前：${esc(r.summary.current?.score ?? "无图像证据")}；最佳假设：${esc(r.summary.best?.score ?? "无")}</p>
+      <table><tr><th>检查</th><th>结果</th><th>证据</th></tr>${checks}</table>
+      ${hyps ? `<h3>可复核的候选约定</h3><table><tr><th>改动</th><th>总分</th><th>图像匹配</th><th>先验</th><th>视野内点数</th></tr>${hyps}</table>` : ""}
+      <div class="diag-cols"><div><h3>可能原因</h3><ul>${causes || "<li>暂无明确反证</li>"}</ul></div><div><h3>建议检查顺序</h3><ol>${tests}</ol></div></div>
+      <p class="hint">${r.limitations.map(esc).join("；")}</p></div>`;
+    status("诊断完成，未修改任何参数");
+  } catch (e) {
+    if (request === S.reqId) status("诊断失败: " + e.message, "err");
+  }
+  if (request === S.reqId) btn.disabled = false;
+};
 
 // ---------------- 批次目录 ----------------
 const KIND_TXT = { upload: "上传", local: "本机目录", archive: "压缩包", sample: "示例" };
@@ -423,20 +619,18 @@ async function batchAction(b, act) {
 }
 $("#batchFilter").oninput = renderBatches;
 $("#btnCalibAll").onclick = showCalibAll;
-function buildBins() {
-  const p = S.ov.points;
-  S.bins = Array.from({ length: NBINS }, () => []);
+function buildBins(style = S.ov?.point_style) {
+  const p = S.ov?.points;
   if (!p) { $("#legend").innerHTML = ""; return; }
-  const maxD = +$("#maxDepth").value || Infinity;
-  const span = p.vmax - p.vmin || 1;
-  for (let i = 0; i < p.u.length; i++) {
-    if (p.depth[i] > maxD) continue;
-    const b = Math.max(0, Math.min(NBINS - 1, Math.floor(((p.value[i] - p.vmin) / span) * (NBINS - 1))));
-    S.bins[b].push(i);
-  }
   const unit = { depth: "m", intensity: "", height: "m" }[p.color_by];
-  $("#legend").innerHTML = `${esc({ depth: "深度", intensity: "强度", height: "高度(自车系)" }[p.color_by])}
-    <div class="bar"></div>${p.vmin.toFixed(1)}${unit} — ${p.vmax.toFixed(1)}${unit}`;
+  const f = p.filters || {}, title = { depth: "深度", intensity: "强度", height: "高度(自车系)" }[p.color_by];
+  const ramp = style?.ramp || [];
+  const bits = [["总数", f.total], ["视野内", f.in_view], ["远裁", f.far], ["近裁", f.near], ["自车", f.ego], ["抽样", f.sampled]];
+  const detail = f.nonfinite || f.behind || f.outside
+    ? `<div class="legend-stats">${[["无效", f.nonfinite], ["相机后", f.behind], ["视野外", f.outside]].filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(" · ")}</div>` : "";
+  $("#legend").innerHTML = `<div class="legend-title">${esc(title)} <span>${p.vmin.toFixed(1)}${unit} — ${p.vmax.toFixed(1)}${unit}</span></div>` +
+    (ramp.length ? `<div class="legend-ramp" style="background:linear-gradient(90deg,${ramp.join(",")})"></div>` : "") +
+    `<div class="legend-stats">${bits.filter(([, n]) => n !== undefined).map(([k, n]) => `<span>${k} ${n}</span>`).join(" · ")}</div>${detail}`;
 }
 
 // ---------------- 类别筛选 ----------------
@@ -487,17 +681,9 @@ function draw() {
   ctx.beginPath(); ctx.rect(0, 0, S.img.naturalWidth, S.img.naturalHeight); ctx.clip();
   const sx = S.img.naturalWidth / S.ov.width, sy = S.img.naturalHeight / S.ov.height;
   const p = S.ov.points;
-  if (p && $("#showPts").checked) {
-    // 点大小按原图像素计，缩小查看时点和图像一起缩小，不会连成一片盖住图像；最小 1 个屏幕像素
-    const s = Math.max(+$("#ptSize").value, 1 / S.zoom), h = s / 2, dens = +$("#ptDensity").value, pal = palette();
-    ctx.globalAlpha = +$("#ptAlpha").value / 100;
-    for (let b = 0; b < NBINS; b++) {
-      const g = S.bins[b];
-      if (!g.length) continue;
-      ctx.fillStyle = pal[b];
-      for (const i of g) if (keep(i, dens)) ctx.fillRect((p.u[i] + 0.5) * sx - 0.5 - h, (p.v[i] + 0.5) * sy - 0.5 - h, s, s);
-    }
-    ctx.globalAlpha = 1;
+  if (p && $("#showPts").checked && S.pointLayer) {
+    // 只画服务端生成的一层 RGBA，不再逐点 fillRect / globalAlpha，重叠点不会糊成色块。
+    ctx.drawImage(S.pointLayer, 0, 0, S.ov.width, S.ov.height);
   }
   if ($("#showAnn").checked) {
     const fs = 12 / S.zoom;
@@ -596,14 +782,7 @@ canvas.addEventListener("mousemove", (e) => {
   const v = (e.clientY - r.top - S.panY) / S.zoom * (S.ov.height / S.img.naturalHeight);
   let txt = `u=${u.toFixed(1)} v=${v.toFixed(1)}  缩放 ${(S.zoom * 100).toFixed(0)}%`;
   const p = S.ov.points;
-  if (p && p.u.length && $("#showPts").checked) {
-    let best = -1, bd = (6 / S.zoom * k) ** 2;
-    for (let i = 0; i < p.u.length; i++) {
-      const d = (p.u[i] - u) ** 2 + (p.v[i] - v) ** 2;
-      if (d < bd) { bd = d; best = i; }
-    }
-    if (best >= 0) txt += `  最近点 深度 ${p.depth[best].toFixed(2)} m`;
-  }
+  if (p?.has_points && $("#showPts").checked) txt += "  点云图层已启用";
   $("#hud").textContent = txt;
   const hit = !drag && $("#showAnn").checked ? pickAnnotation(u, v, 6 / S.zoom * k) : null;
   const tip = $("#tip");
@@ -622,6 +801,23 @@ canvas.addEventListener("wheel", (e) => {
   draw();
 }, { passive: false });
 canvas.addEventListener("dblclick", () => { fitView(); draw(); });
+canvas.addEventListener("click", async (e) => {
+  if (!S.picking) return;
+  const r = canvas.getBoundingClientRect(), kx = S.ov.width / S.img.naturalWidth, ky = S.ov.height / S.img.naturalHeight;
+  const pixel = [(e.clientX - r.left - S.panX) / S.zoom * kx, (e.clientY - r.top - S.panY) / S.zoom * ky];
+  const lidar = $("#corrLidar").value;
+  if (!lidar) return;
+  const context = [S.sid, S.idx, S.cam], request = S.reqId, btn = $("#btnPickCorr"); btn.disabled = true;
+  try {
+    const q = new URLSearchParams({ lidar, pixel: pixel.join(","), radius_px: 10, sync: $("#sync").checked });
+    const p = await (await api(`/api/sessions/${S.sid}/frames/${S.idx}/correction/pick/${encodeURIComponent(S.cam)}?${q}`)).json();
+    if (request !== S.reqId || !S.picking || context.join("|") !== [S.sid, S.idx, S.cam].join("|")) return;
+    S.correspondences.push(p); S.pnp = null; $("#btnSolvePnp").disabled = S.correspondences.length < 6;
+    $("#corrInfo").textContent = `已选 ${S.correspondences.length} 组对应点（至少 6 组）。最近点距点击 ${p.distance_px} px。`;
+    status(`已添加对应点 ${S.correspondences.length}`, "ok");
+  } catch (err) { if (request === S.reqId) status("选点失败: " + err.message, "err"); }
+  if (request === S.reqId) btn.disabled = false;
+});
 window.addEventListener("resize", () => { resizeCanvas(); draw(); if (S.v3d && !$("#view3d").hidden) { S.v3d.resize(); draw3DLabels(); } });
 window.addEventListener("keydown", (e) => {
   if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
@@ -634,16 +830,39 @@ $("#btnAppend").onclick = appendFiles;
 $("#frame").onchange = (e) => selectFrame(+e.target.value);
 $("#prev").onclick = () => selectFrame(S.idx - 1);
 $("#next").onclick = () => selectFrame(S.idx + 1);
-$("#camera").onchange = (e) => { S.cam = e.target.value; loadView(true); };
-$("#colorBy").onchange = () => { loadView(false); refreshGrid(); };
-$("#sync").onchange = () => { loadView(false); refreshGrid(); };
-for (const id of ["#showPts", "#showAnn", "#show2d", "#show3d"]) $(id).onchange = () => { updateRenderLink(); draw(); if (S.scene) build3DLines(); refreshGrid(); };
-for (const id of ["#showLabel", "#ptSize", "#ptAlpha", "#ptDensity", "#ptTone"]) {
+$("#camera").onchange = (e) => changeCamera(e.target.value);
+$("#colorBy").onchange = () => { S.ptReqId++; releasePoints(); loadView(false); refreshGrid(); };
+$("#sync").onchange = async () => {
+  clearCorrespondences();
+  S.ptReqId++; releasePoints(); await loadView(false); refreshGrid();
+  status("时间同步模型已变化，对应点已清空，请重新选点", "warn");
+};
+for (const id of ["#showPts", "#showAnn", "#show2d", "#show3d"]) $(id).onchange = () => {
+  updateRenderLink(); if (id === "#showPts") loadPointLayer(); else draw();
+  if (S.scene) build3DLines(); refreshGrid();
+};
+for (const id of ["#showLabel"]) {
   $(id).oninput = () => { updateRenderLink(); draw(); };
   $(id).addEventListener("change", refreshGrid);
 }
-$("#maxDepth").onchange = () => { if (S.ov) { buildBins(); draw(); } };
+for (const id of ["#ptSize", "#ptAlpha", "#ptDensity", "#ptTone", "#ptCmap", "#depthScale"]) {
+  $(id).oninput = () => { updateRenderLink(); schedulePoints(); };
+  $(id).addEventListener("change", refreshGrid);
+}
+for (const id of ["#minDepth", "#maxDepth", "#egoFilter", "#zbuffer"]) $(id).onchange = () => {
+  S.ptReqId++; releasePoints(); loadView(false);
+};
 
+$("#btnPointReset").onclick = () => {
+  const defaults = { ptSize: 0, ptAlpha: 68, ptDensity: 30, ptTone: "soft", ptCmap: "turbo", depthScale: "sqrt",
+                     minDepth: 0.8, maxDepth: 120, egoFilter: true, zbuffer: true };
+  for (const [id, value] of Object.entries(defaults)) {
+    const el = $("#" + id);
+    if (el.type === "checkbox") el.checked = value; else el.value = String(value);
+  }
+  for (const r of document.querySelectorAll('input[type="range"]')) paintRange(r);
+  S.ptReqId++; releasePoints(); loadView(false); updateRenderLink();
+};
 function refreshGrid() { if (!$("#viewGrid").hidden) loadGrid(); }
 function showTab(name) {
   document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("active", x.dataset.tab === name));
@@ -676,25 +895,27 @@ function loadGrid() {
   const box = $("#grid");
   box.style.setProperty("--cols", cols);
   const w = Math.min(1600, Math.ceil(($("#viewGrid").clientWidth || 1200) / cols * (window.devicePixelRatio || 1)));
-  const q = new URLSearchParams({ color_by: $("#colorBy").value, lidar: $("#showPts").checked, ann: $("#showAnn").checked,
-                                  sync: $("#sync").checked, point_size: $("#ptSize").value, alpha: +$("#ptAlpha").value / 100,
-                                  density: +$("#ptDensity").value / 100, tone: $("#ptTone").value, max_w: Math.max(64, w) });
+  const q = renderQuery();
+  q.set("max_w", String(Math.max(64, w)));
   const key = `${S.sid}|${S.idx}|${q}${groupsParam()}`;
   if (box.dataset.key === key) return;
   box.dataset.key = key;
   box.innerHTML = cams.length ? "" : '<p class="muted">该帧没有相机</p>';
   for (const c of cams) {
+    const cq = new URLSearchParams(q);
+    // 相机局部修正不能套到同一帧的其他相机上；当前相机保留预览，其余使用已确认/基准投影。
+    if (c !== S.cam) { cq.delete("manual_delta"); cq.delete("camera_matrix"); }
     const fig = document.createElement("figure");
     fig.title = `${c}：点击放大查看`;
     const img = new Image();
     img.alt = c;
-    api(`/api/sessions/${S.sid}/frames/${S.idx}/render/${encodeURIComponent(c)}?${q}${groupsParam()}`)
+    api(`/api/sessions/${S.sid}/frames/${S.idx}/render/${encodeURIComponent(c)}?${cq}${groupsParam()}`)
       .then((r) => r.blob()).then((b) => { if (box.dataset.key === key) img.src = URL.createObjectURL(b); })
       .catch((e) => { if (box.dataset.key === key) fig.innerHTML = `<figcaption>${esc(c)}</figcaption><div class="err">无法显示：${esc(e.message)}</div>`; });
     img.onload = () => URL.revokeObjectURL(img.src);
     fig.append(img);
     fig.insertAdjacentHTML("beforeend", `<figcaption>${esc(c)}</figcaption>`);
-    fig.onclick = () => { S.cam = c; $("#camera").value = c; showTab("cam"); loadView(true); };
+    fig.onclick = () => { changeCamera(c); showTab("cam"); };
     box.append(fig);
   }
   status(`${f.frame_id}：${cams.length} 个相机`);
@@ -726,7 +947,7 @@ $("#btnBatch").onclick = async () => {
     $("#panel").innerHTML = `<p>共 ${r.total} 项：${sum}。点击行跳转。</p>
       <table><tr><th>#</th><th>帧</th><th>相机</th><th>结论</th><th>得分</th><th>说明</th></tr>${rows}</table>`;
     for (const tr of document.querySelectorAll("#panel tr.clickable")) {
-      tr.onclick = () => { S.cam = tr.dataset.c; showTab("cam"); selectFrame(+tr.dataset.i); };
+      tr.onclick = () => { S.cam = tr.dataset.c; $("#camera").value = tr.dataset.c; showTab("cam"); selectFrame(+tr.dataset.i); };
     }
     status("批量检查完成");
   } catch (e) { status("批量检查失败: " + e.message, "err"); }
@@ -952,16 +1173,17 @@ for (const o of document.querySelectorAll("output[for]")) {
     if (!h) continue;
     if (!sec.id) sec.id = "secData";
     sec.classList.toggle("collapsed", saved.includes(sec.id));
-    h.tabIndex = 0;
-    h.setAttribute("role", "button");
-    h.setAttribute("aria-expanded", String(!sec.classList.contains("collapsed")));
+    const btn = document.createElement("button");
+    btn.type = "button"; btn.className = "sec-toggle";
+    btn.setAttribute("aria-expanded", String(!sec.classList.contains("collapsed")));
+    while (h.firstChild) btn.appendChild(h.firstChild);
+    h.appendChild(btn);
     const flip = () => {
       sec.classList.toggle("collapsed");
-      h.setAttribute("aria-expanded", String(!sec.classList.contains("collapsed")));
+      btn.setAttribute("aria-expanded", String(!sec.classList.contains("collapsed")));
       localStorage.setItem(KEY, JSON.stringify([...document.querySelectorAll("#side section.collapsed")].map((x) => x.id)));
     };
-    h.addEventListener("click", flip);
-    h.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); } });
+    btn.addEventListener("click", flip);
   }
 }
 // 滑块左侧填充强调色
@@ -980,9 +1202,17 @@ for (const r of document.querySelectorAll('input[type=range]')) {
   const max = () => Math.max(MIN, Math.min(640, window.innerWidth - 420));
   let raf = 0;
   const notify = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => window.dispatchEvent(new Event("resize"))); };
+  const syncAria = () => {
+    const width = Math.round(side.getBoundingClientRect().width);
+    bar.setAttribute("aria-valuemin", String(MIN));
+    bar.setAttribute("aria-valuemax", String(max()));
+    bar.setAttribute("aria-valuenow", String(width));
+    bar.setAttribute("aria-valuetext", `侧栏宽度 ${width} 像素`);
+  };
   const apply = (w, save = true) => {
     if (w == null) document.documentElement.style.removeProperty("--side-w");
     else document.documentElement.style.setProperty("--side-w", Math.round(Math.min(max(), Math.max(MIN, w))) + "px");
+    syncAria();
     if (save) {
       if (w == null) localStorage.removeItem(KEY);
       else localStorage.setItem(KEY, String(side.getBoundingClientRect().width));
@@ -990,7 +1220,7 @@ for (const r of document.querySelectorAll('input[type=range]')) {
     notify();
   };
   const saved = +localStorage.getItem(KEY);
-  if (saved) apply(saved, false);
+  apply(saved || side.getBoundingClientRect().width, false);
   bar.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
@@ -1015,6 +1245,7 @@ for (const r of document.querySelectorAll('input[type=range]')) {
   // 窗口变小时侧栏不能把主区挤没
   window.addEventListener("resize", () => {
     if (side.getBoundingClientRect().width > max() + 1) document.documentElement.style.setProperty("--side-w", max() + "px");
+    syncAria();
   });
 }
 
@@ -1044,6 +1275,147 @@ async function loadSamples() {
     }
   } catch (_) { /* 旧后端没有该接口 */ }
 }
+
+// ---------------- 格式转换配置 ----------------
+async function loadConversionProfiles() {
+  try {
+    const r = await (await api("/api/conversion/profiles")).json();
+    S.profiles = r.profiles;
+    $("#profileList").innerHTML = r.profiles.length ? r.profiles.map((p, i) => {
+      const s = p.profile.adapter || {}, count = [s.cameras, s.lidars, s.annotations].filter(Boolean).length;
+      return `<div class="profile-row" data-i="${i}"><b>${esc(p.name)}</b>${p.description ? `<span class="muted"> · ${esc(p.description)}</span>` : ""}
+        <span class="muted"> · ${count} 类映射</span><span class="profile-actions">
+        <a href="#" data-a="script">下载脚本</a><a href="#" data-a="json">配置 JSON</a><a href="#" data-a="del">删除</a></span></div>`;
+    }).join("") : '<span class="muted">还没有保存的配置。可下载自动识别结果为适配器，包装成配置后导入。</span>';
+    for (const row of $("#profileList").querySelectorAll(".profile-row")) {
+      const p = r.profiles[+row.dataset.i];
+      for (const a of row.querySelectorAll("a")) a.onclick = async (e) => {
+        e.preventDefault();
+        if (a.dataset.a === "script") {
+          try {
+            const resp = await api(`/api/conversion/profiles/${encodeURIComponent(p.name)}/script`);
+            downloadBlob(await resp.blob(), `${p.name}_convert.py`); status("转换脚本已下载；运行需安装 SensorLens", "ok");
+          } catch (err) { status("下载脚本失败: " + err.message, "err"); }
+        } else if (a.dataset.a === "json") {
+          downloadBlob(new Blob([JSON.stringify(p.profile, null, 2)], { type: "application/json" }), `${p.name}.json`);
+        } else if (confirm(`删除转换配置「${p.name}」？源数据不会受影响。`)) {
+          try { await api(`/api/conversion/profiles/${encodeURIComponent(p.name)}`, { method: "DELETE" }); await loadConversionProfiles(); }
+          catch (err) { status("删除失败: " + err.message, "err"); }
+        }
+      };
+    }
+  } catch (e) { $("#profileList").textContent = "读取转换配置失败: " + e.message; }
+}
+function downloadBlob(blob, name) {
+  const u = URL.createObjectURL(blob), a = document.createElement("a");
+  a.href = u; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000);
+}
+function inferredProfileName(role, used) {
+  const base = role === "calib" ? "calibration_mapping" : "frame_mapping";
+  if (!used.has(base)) return base;
+  let i = 2;
+  while (used.has(`${base}_${i}`)) i++;
+  return `${base}_${i}`;
+}
+function refreshProfileForm() {
+  const index = +$("#profileInferred").value;
+  const inferred = S.profileMode === "inferred" && !!S.inferredProfiles[index];
+  const selected = S.profileMode === "selected" && !!S.selectedProfile;
+  const source = inferred ? S.inferredProfiles[index] : (selected ? S.selectedProfile : null);
+  $("#profileName").value = source?.name || "";
+  $("#profileDescription").value = source?.description || "";
+  $("#btnSaveInferred").disabled = !inferred;
+  $("#btnSaveProfile").disabled = !selected;
+  $("#profileInfo").textContent = inferred ? "当前编辑自动识别结果；名称已区分，可在保存前修改。"
+    : selected ? "当前编辑导入的配置；可在保存前修改名称和说明。" : "请选择识别结果或导入完整配置。";
+}
+function fillInferredProfiles() {
+  S.profileMode = "inferred";
+  S.inferredProfiles = [];
+  const list = $("#profileInferred"); list.innerHTML = "";
+  const used = new Set((S.profiles || []).map((p) => p.name));
+  for (const [i, f] of (S.sessionInfo?.index_info?.inferred_formats || []).entries()) {
+    if (!f.adapter) continue;
+    const name = inferredProfileName(f.role, used);
+    used.add(name);
+    const profile = { name, description: "由当前会话自动识别结果保存", adapter: f.adapter };
+    const n = S.inferredProfiles.push(profile) - 1;
+    const o = document.createElement("option"); o.value = n; o.textContent = `${profile.name} · ${(f.notes || []).length} 条依据`;
+    list.appendChild(o);
+  }
+  $("#profileInferredRow").hidden = !S.inferredProfiles.length;
+  $("#btnSaveInferred").disabled = !S.inferredProfiles.length;
+  refreshProfileForm();
+}
+async function saveSelectedProfile(profile, inferred = false) {
+  if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+    status("请先读取完整的转换配置 JSON（含 name 和 adapter）", "warn");
+    return;
+  }
+  const updated = { ...profile, name: $("#profileName").value.trim() || profile.name,
+    description: $("#profileDescription").value };
+  const inferredIndex = inferred ? S.inferredProfiles.indexOf(profile) : -1;
+  if (S.selectedProfile === profile) S.selectedProfile = updated;
+  try {
+    const r = await (await api("/api/conversion/profiles", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(updated) })).json();
+    await loadConversionProfiles();
+    if (inferredIndex >= 0) {
+      S.inferredProfiles[inferredIndex] = updated;
+      $("#profileInferred").selectedIndex = inferredIndex;
+      $("#profileInferred").options[inferredIndex].textContent = `${updated.name} · 已保存`;
+    }
+    S.profileMode = inferred ? "inferred" : "selected";
+    refreshProfileForm();
+    status(`转换配置「${r.name}」已保存`, "ok");
+    return r;
+  } catch (e) { status("保存失败: " + e.message, "err"); }
+}
+$("#btnSaveInferred").onclick = async () => {
+  S.profileMode = "inferred";
+  refreshProfileForm();
+  const p = S.inferredProfiles[+$("#profileInferred").value];
+  if (p) await saveSelectedProfile(p, true);
+};
+$("#btnSaveProfile").onclick = () => {
+  S.profileMode = "selected";
+  refreshProfileForm();
+  return saveSelectedProfile(S.selectedProfile);
+};
+$("#profileInferred").onchange = () => { S.profileMode = "inferred"; refreshProfileForm(); };
+$("#profileName").maxLength = 120;
+$("#profileName").oninput = () => {
+  const index = +$("#profileInferred").value;
+  const inferred = S.profileMode === "inferred" && S.inferredProfiles[index];
+  if (inferred) inferred.name = $("#profileName").value;
+  if (S.profileMode === "selected" && S.selectedProfile) {
+    S.selectedProfile.name = $("#profileName").value;
+    $("#btnSaveProfile").disabled = false;
+  }
+};
+$("#profileDescription").oninput = () => {
+  const index = +$("#profileInferred").value;
+  const inferred = S.profileMode === "inferred" && S.inferredProfiles[index];
+  if (inferred) inferred.description = $("#profileDescription").value;
+  if (S.profileMode === "selected" && S.selectedProfile) {
+    S.selectedProfile.description = $("#profileDescription").value;
+    $("#btnSaveProfile").disabled = false;
+  }
+};
+$("#profileFile").onchange = async () => {
+  const file = $("#profileFile").files[0]; if (!file) return;
+  try {
+    const p = JSON.parse(await file.text());
+    if (!p || typeof p !== "object" || Array.isArray(p) || !p.adapter || typeof p.adapter !== "object") {
+      throw new Error("这不是完整转换配置；需要 { name, adapter, ... } 对象");
+    }
+    S.selectedProfile = p;
+    S.profileMode = "selected";
+    $("#btnSaveProfile").disabled = false;
+    refreshProfileForm();
+    $("#profileInfo").textContent = `已读取 ${file.name}，点击“保存所选配置”校验并保存。`;
+  } catch (e) { $("#profileInfo").textContent = "读取失败: " + e.message; $("#btnSaveProfile").disabled = true; }
+};
 
 // ---------------- 导出到文件夹 ----------------
 function rangesOf(idx) {
@@ -1084,6 +1456,11 @@ function showExport(j) {
   }
 }
 $("#btnExport").onclick = async () => {
+  if (S.manualPreview) {
+    status("手动修正尚未保存；请先确认修正或恢复显示后再导出", "warn");
+    $("#exportInfo").textContent = "批量导出使用已确认的投影，不包含临时预览。";
+    return;
+  }
   const dir = $("#exportDir").value.trim();
   if (!dir) { status("请先填写或选择导出文件夹", "warn"); $("#exportDir").focus(); return; }
   const kinds = [["#expCam", "camera"], ["#expGrid", "surround"], ["#expBev", "bev"]]
@@ -1091,8 +1468,7 @@ $("#btnExport").onclick = async () => {
   if (!kinds.length) { status("至少选择一种导出内容", "warn"); return; }
   localStorage.setItem("sensorlens.exportDir", dir);
   const body = { out_dir: dir, frames: exportFrames(), kinds, sync: $("#sync").checked,
-    style: { color_by: $("#colorBy").value, point_size: +$("#ptSize").value, alpha: +$("#ptAlpha").value / 100,
-             density: +$("#ptDensity").value / 100, tone: $("#ptTone").value, lidar: $("#showPts").checked, ann: $("#showAnn").checked } };
+    style: { color_by: $("#colorBy").value, ...pointSettings(), lidar: $("#showPts").checked, ann: $("#showAnn").checked } };
   if (S.hidden.size) body.groups = S.cats.map((c) => c.name).filter((n) => !S.hidden.has(n)).join(",");
   $("#btnExport").disabled = true;
   try {
@@ -1191,6 +1567,7 @@ async function initDesktop() {
 loadAdapters();
 loadSamples();
 loadBatches();
+loadConversionProfiles();
 initDesktop();
 const sid = new URLSearchParams(location.search).get("s");
 if (sid) {

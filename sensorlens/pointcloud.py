@@ -6,6 +6,7 @@ load_points_ex 额外返回逐点时间（float64，未换算单位），没有�
 from __future__ import annotations
 
 import io
+import re
 import struct
 
 import numpy as np
@@ -17,6 +18,14 @@ _PLY_TYPES = {"char": "i1", "uchar": "u1", "short": "i2", "ushort": "u2", "int":
               "int32": "i4", "uint32": "u4", "float32": "f4", "float64": "f8"}
 _INTENSITY_NAMES = ("intensity", "i", "reflectance", "remission", "scalar_intensity")
 TIME_NAMES = ("t", "time", "timestamp", "offset_time", "time_offset", "ts")
+
+
+def _number(token: str) -> bool:
+    try:
+        float(token)
+        return True
+    except ValueError:
+        return False
 
 
 def _finish(cols: dict[str, np.ndarray], time_field: str | None = None):
@@ -185,8 +194,30 @@ def load_points_ex(data: bytes, filename: str, dims: int = 4, time_column: int |
     if name.endswith(".ply"):
         return _read_ply(data, time_field)
     if name.endswith((".txt", ".csv", ".xyz")):
-        text = data.decode("utf-8", errors="replace").replace(",", " ")
-        return _from_array(np.loadtxt(io.StringIO(text), ndmin=2), time_column)
+        base = name.replace("\\", "/").rsplit("/", 1)[-1]
+        if re.search(r"(^|[/_.-])(pose|odometry|calib|calibration|param|params|parameter|parameters|"
+                     r"extrinsic|extrinsics|intrinsic|intrinsics|transform|trajectory|localization)([/_.-]|$)", base):
+            raise ValueError(f"{filename}: 看起来是位姿/标定文本，不是点云")
+        text = data.decode("utf-8-sig", errors="replace").replace(",", " ")
+        rows = [ln.split() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        if rows and all(not _number(tok) for tok in rows[0]) and all(
+                re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok) for tok in rows[0]):
+            header = {tok.lower() for tok in rows[0]}
+            if header & {"pose", "odometry", "calib", "calibration", "extrinsic", "intrinsic", "transform"}:
+                raise ValueError(f"{filename}: 表头表明这是位姿/标定文本，不是点云")
+            rows = rows[1:]  # x,y,z,intensity 表头
+        if any(not _number(tok) for row in rows for tok in row):
+            raise ValueError(f"{filename}: 点云文本含有非数值字段，拒绝把日志/元数据当作点云")
+        if not rows:
+            return np.zeros((0, 4), np.float32), None
+        widths = {len(row) for row in rows}
+        if len(widths) != 1:
+            raise ValueError(f"{filename}: 点云文本每行的列数不一致：{sorted(widths)}")
+        # 单行 12/16 个数通常是摊平的 3x4/4x4 位姿或标定矩阵，不是点云。
+        # 不限制坐标范围或行数，避免误伤世界系/UTM 点云和合法的少量点。
+        if len(rows) == 1 and next(iter(widths)) in (12, 16):
+            raise ValueError(f"{filename}: 数值形状像位姿/标定矩阵，拒绝作为点云读取")
+        return _from_array(np.loadtxt(io.StringIO("\n".join(" ".join(r) for r in rows)), ndmin=2), time_column)
     raise ValueError(f"不支持的点云格式: {filename}")
 
 

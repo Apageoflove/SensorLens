@@ -26,9 +26,9 @@ from .adapter import apply_adapter, detect, looks_canonical
 from .integrity import ImageChecker, ImageCorrupt, ZipCopies
 from .motion import Trajectory
 from .pointcloud import load_points_ex
-from .schema import Frame, SchemaError, iter_named, normalize_doc, parse_frame, sensor_names
+from .schema import DEFAULT_CONVENTIONS, Frame, SchemaError, iter_named, merge_conventions, normalize_doc, parse_frame, sensor_names
 
-INDEX_VERSION = 8
+INDEX_VERSION = 13
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 POINTS_EXT = (".bin", ".pcd", ".ply", ".npy")
 DATA_EXT = IMAGE_EXT + POINTS_EXT + (".json",)
@@ -314,11 +314,28 @@ def _frame_ref(name: str, sub: int, fid: str, d: dict, f: Frame, missing: list[s
                     missing)
 
 
+def _calibration_list_entry(entry) -> bool:
+    """BEV 式无图无标注的标定条目；真实帧即使文件名叫 calibration 也不能走这条捷径。"""
+    if not isinstance(entry, dict):
+        return False
+    if automap._find(entry, automap.IMAGE_KEYS, automap._img, 2, any_key=True) or automap._find(
+            entry, automap.PC_KEYS, automap._pc, 2, any_key=True):
+        return False
+    # 静态共享标定可以有标定列表直接写相机内参，也可以放在 camera_internal 下。
+    has_intrinsic = bool(automap._find(entry, automap.INTR_KEYS, automap._intr, 2))
+    if not has_intrinsic:
+        return False
+    for _, members, _ in automap._collections(entry, 2):
+        if automap._ann_kinds(members):
+            return False
+    return True
+
+
 def _scan(ds: "Dataset", names: list[str]) -> list[dict]:
     """读取一批 JSON，返回每个文件的 extends 目标和其中的帧（或错误）。"""
     out = []
     for n in names:
-        item: dict = {"name": n, "extends": None, "error": None, "frames": [], "skipped": [], "used": []}
+        item: dict = {"name": n, "extends": None, "error": None, "frames": [], "skipped": [], "warnings": [], "used": []}
         size = ds.store.size(n) if hasattr(ds.store, "size") else 0
         if size > MAX_FRAME_JSON:
             item["error"] = (f"文件 {size / 1048576:.0f} MB，太大，不像单帧 JSON，已跳过（若是 nuScenes 元数据，"
@@ -333,10 +350,6 @@ def _scan(ds: "Dataset", names: list[str]) -> list[dict]:
             continue
         if isinstance(raw, dict) and isinstance(raw.get("extends"), str):
             item["extends"] = ds.resolve(raw["extends"], posixpath.dirname(n))
-        if n in ds.calib_files():
-            item["skipped"].append([n, "只有相机标定，作为同目录各帧的公共标定使用"])
-            out.append(item)
-            continue
         try:
             docs = ds._canonical(n)
         except Exception as e:  # noqa: BLE001 - 单个文件出错不影响整个数据集
@@ -344,15 +357,36 @@ def _scan(ds: "Dataset", names: list[str]) -> list[dict]:
             out.append(item)
             continue
         stem = posixpath.splitext(posixpath.basename(n))[0]
+        cm = ds.calib_files()
+        calib_only = n in cm and all(
+            not d.get("annotations") and not d.get("lidars") and not any(
+                c.get("image") or c.get("path") for _, c in iter_named(d.get("cameras"))) for d in docs if isinstance(d, dict))
+        if calib_only:
+            item["skipped"].append([n, "只有相机标定，作为同目录各帧的公共标定使用"])
+            out.append(item)
+            continue
         for i, d in enumerate(docs):
             label = n if len(docs) == 1 else f"{n}#{i}"
             d = normalize_doc(d)
-            if not sensor_names(d, "cameras") and not sensor_names(d, "lidars"):
-                item["skipped"].append([label, "没有相机或雷达"])
-                continue
+            if not sensor_names(d, "cameras") and not sensor_names(d, "lidars") \
+                    and d.get("annotations"):
+                # 纯标注文档也交给同 clip 的标定/图片流关联，不能先作为无传感器错误丢弃。
+                d = ds._merge_calib(ds._attach_rig([d], n)[0], n)
+                if not sensor_names(d, "cameras") and not sensor_names(d, "lidars"):
+                    item["skipped"].append([label, "没有相机或雷达"])
+                    continue
             try:
                 d = ds.with_sizes(d, posixpath.dirname(n), n)
-                f = parse_frame(d, source=n, base_dir=posixpath.dirname(n))
+                parse_notes: list[str] = []
+                f = parse_frame(d, source=n, base_dir=posixpath.dirname(n), warnings=parse_notes,
+                                tolerate_invalid=True)
+                # 原始规范没有写 camera 的单个相机帧，2D 标注仍应显示在该唯一相机上。
+                if len(f.cameras) == 1 and any(a.kind in ("box2d", "polyline2d", "polygon2d", "points2d")
+                                               and a.camera is None for a in f.annotations):
+                    cam = next(iter(f.cameras))
+                    for a in f.annotations:
+                        if a.kind in ("box2d", "polyline2d", "polygon2d", "points2d") and a.camera is None:
+                            a.camera = cam
             except (SchemaError, ValueError, TypeError) as e:
                 item["skipped"].append([label, str(e)])
                 continue
@@ -365,6 +399,7 @@ def _scan(ds: "Dataset", names: list[str]) -> list[dict]:
                 else:
                     item["used"].append(img)
             item["frames"].append(asdict(_frame_ref(n, i, fid, d, f, missing)))
+            item["warnings"].extend([label, note] for note in parse_notes)
         out.append(item)
     return out
 
@@ -398,7 +433,9 @@ class Dataset:
         self.pointclouds = [n for n in names if n.lower().endswith(POINTS_EXT)]
         self._docs = LRU(16)
         self._frames = LRU(64)
+        self._image_claims: dict[str, set[tuple[str, tuple[str, str, str, int]]]] = {}
         self._points = LRU(6)
+        self._projection_lock = threading.Lock()
         self._traj: dict[str, Trajectory] = {}
         self._traj_lock = threading.Lock()
         self.images_checked = ImageChecker(store)
@@ -492,6 +529,8 @@ class Dataset:
                 return spec
         ad = self._infer(doc)
         if ad is None:
+            if isinstance(doc, dict) and (isinstance(doc.get("image"), str) or isinstance(doc.get("camera"), dict)):
+                return None  # 单图简写即使带少量未知元数据，也仍可按图片浏览
             raise SchemaError("无法识别 JSON 格式：没有找到相机、图片路径、点云或标注（可以在 adapters/ 下写一个适配器）")
         return ad
 
@@ -549,8 +588,10 @@ class Dataset:
             return self._calib
         out: dict[str, list[dict]] = {}
         if self.adapter_name == "auto" and self.virtual is None:
-            # 抽样之外，路径像标定目录的小 JSON 全部读一遍：每个 clip（甚至每帧）一套标定的数据里标定文件很多
-            extra = [n for n in self._json_names() if CALIB_PATH.search(n) and (
+            names = self._json_names()
+            # 抽样之外，路径或文件名像标定的小 JSON 也全部检查，覆盖逐帧相机标定文件。
+            extra = [n for n in names if (CALIB_PATH.search(n) or re.search(
+                r"camera|sensor|calib", posixpath.basename(n), re.I)) and (
                 not hasattr(self.store, "size") or self.store.size(n) <= 256 * 1024)][:MAX_CALIB_FILES]
             for n in dict.fromkeys(self._sample_names() + extra):
                 d = self._peek(n)
@@ -560,10 +601,64 @@ class Dataset:
                 ad = self._infer(d)
                 if ad and automap.role(ad) == "calib":
                     cams = [c for fr in apply_adapter(d, ad) for c in fr.get("cameras", [])]
+                    # 共享标定列表用稳定条目序号保留 image0/image1… 身份；普通单相机文件用文件名。
+                    if isinstance(d, list) and d and all(isinstance(x, dict) for x in d) \
+                            and all(_calibration_list_entry(x) for x in d):
+                        # 通用自动识别对匿名列表只能给出同一个占位名；共享标定按条目序号保持身份。
+                        cams = [dict(c, name=c.get("name") if c.get("name") not in (None, "camera")
+                                     else f"image{i}") for i, c in enumerate(cams)]
+                    else:
+                        for c in cams:
+                            if not c.get("name"):
+                                c["name"] = "camera"
+                        # 单相机标定优先保留可信的 sensor/camera ID；只有通用或产物身份才退回文件名。
+                        if len(cams) == 1:
+                            stem = rig._stem(n)
+                            if all(sec.get("items") != "rig.*" and not sec.get("items", "").endswith(".*")
+                                   for sec in ad.get("cameras", [])) and not isinstance(d, list):
+                                if rig._is_generic_name(cams[0].get("name")):
+                                    path = automap._camera_name([d])
+                                    candidate = automap._get(d, path) if path else None
+                                    if candidate is not None and not rig._is_generic_name(candidate):
+                                        cams[0]["name"] = str(candidate)
+                                if rig._is_generic_name(cams[0].get("name")):
+                                    if re.fullmatch(r"(?:cam|camera)[_-]?(?:\d+(?:\.\d+){3})", stem, re.I):
+                                        stem = re.sub(r"^(?:cam|camera)[_-]?", "", stem, flags=re.I)
+                                    cams[0]["name"] = stem
                     if cams:
                         out[n] = cams
         self._calib = out
         return out
+
+    def _calib_entry(self, name: str) -> tuple[str, list[dict]] | None:
+        """返回某帧对应的标定文件和相机列表；同时间戳优先，且只在帧所属 clip 内查找。"""
+        cm = self._calib_map()
+        if not cm:
+            return None
+        t = rig.stamp_of(name) or rig.to_seconds_auto(posixpath.splitext(posixpath.basename(name))[0])
+        fscope = rig.scope_of(posixpath.dirname(name) + "/x")
+        if fscope:
+            scopes = {rig.scope_of(k) for k in cm}
+            ancestors = [s for s in scopes if not s or fscope == s or fscope.startswith(s + "/")]
+            if not ancestors:
+                return None
+            scope = max(ancestors, key=lambda s: (s.count("/"), len(s)))
+            scoped = [k for k in cm if rig.scope_of(k) == scope]
+        else:
+            scoped = list(cm)
+            roots = [k for k in cm if not rig.scope_of(k)]
+            if roots:
+                scoped = roots
+            elif len(cm) != 1:
+                return None  # 根目录帧不能任意借用某个子 clip 的标定
+        near = sorted(scoped, key=lambda k: (rig.stamp_of(k) is not None, k))[0]
+        if t is not None:
+            timed = [fname for fname in scoped if (ft := rig.stamp_of(fname)) is not None and abs(ft - t) <= 1e-6]
+            if len(timed) == 1:
+                return timed[0], cm[timed[0]]
+            if timed:
+                return None  # 同一作用域内出现重复时间戳，不能任意选一个
+        return near, cm[near]
 
     def rigs(self) -> list:
         if self._rig_list is None:
@@ -588,6 +683,14 @@ class Dataset:
                 continue
             t = rig.to_seconds_auto(doc.get("timestamp")) or rig.stamp_of(name)
             new = rg.cameras_at(t)
+            if not new and t is None:
+                new = []
+                stem = posixpath.splitext(posixpath.basename(name))[0]
+                for _, spec, stream in rg.links:
+                    same = [f for f in stream.files if posixpath.splitext(posixpath.basename(f))[0] == stem]
+                    if len(same) == 1:
+                        new.append(dict(spec, name=rig._display_name(spec.get("name"), stream.name),
+                                        image="/" + same[0]))
             if not new:
                 out.append(doc)
                 continue
@@ -603,44 +706,34 @@ class Dataset:
         return out
 
     def _rig_frames(self) -> list[FrameRef]:
-        """没有逐帧 JSON、只有标定和按相机分目录的图片时，以图片最多的相机为基准，每个时刻一帧。"""
+        """没有逐帧 JSON、只有标定和按相机分目录的图片时，按同步时刻建立帧并避免重复用图。"""
         refs = []
+        reserved: set[str] = set()
         for i, rg in enumerate(self.rigs()):
-            for t in rg.reference_times():
-                cams = rg.cameras_at(t)
+            for t in rg.frame_times():
+                cams = rg.cameras_at(t, reserved)
                 if not cams:
                     continue
+                reserved.update(c["image"].lstrip("/") for c in cams)
+                key = json.dumps({"rig": i, "timestamp": t, "cameras": cams}, ensure_ascii=False)
                 cloud = rg.cloud_at(t)
-                refs.append(FrameRef(f"{RIG_FRAME}{i}:{t!r}", 0, f"{t:.6f}", [c["name"] for c in cams],
+                refs.append(FrameRef(f"{RIG_FRAME}{key}", 0, f"{t:.6f}", [c["name"] for c in cams],
                                      [cloud["name"]] if cloud else [], rg.scope, t))
         return refs
 
     def _rig_doc(self, key: str) -> dict:
-        i, t = key.split(":", 1)
-        rg = self.rigs()[int(i)]
-        t = float(t)
-        doc = {"frame_id": f"{t:.6f}", "timestamp": t, "sequence": rg.scope, "cameras": rg.cameras_at(t)}
+        item = json.loads(key)
+        rg = self.rigs()[item["rig"]]
+        t = item["timestamp"]
         cloud = rg.cloud_at(t)
-        if cloud:
-            doc["lidars"] = [cloud]
-        return doc
+        return {"frame_id": f"{t:.6f}", "timestamp": t, "sequence": rg.scope,
+                "cameras": item["cameras"], "lidars": [cloud] if cloud else []}
 
     def _merge_calib(self, docs: list[dict], name: str) -> list[dict]:
-        cm = self._calib_map()
-        if not cm:
+        entry = self._calib_entry(name)
+        if entry is None:
             return docs
-        d = posixpath.dirname(name)
-        near = None
-        while near is None:
-            hits = [k for k in cm if posixpath.dirname(k) == d]
-            if hits:
-                near = cm[sorted(hits)[0]]
-            elif not d:
-                near = cm[sorted(cm)[0]] if len(cm) == 1 else []
-            else:
-                d = posixpath.dirname(d)
-        if not near:
-            return docs
+        _, near = entry
         out = []
         for doc in docs:
             doc = dict(doc)
@@ -671,13 +764,17 @@ class Dataset:
         return out
 
     def with_sizes(self, d: dict, base_dir: str, source: str = "") -> dict:
-        """有内参但没写 width/height 的相机，从图片文件头读取分辨率（内参对应的就是原图尺寸）。"""
+        """没写 width/height 时从图片文件头补齐；归一化 2D 框即使没有内参也需要实际尺寸。"""
         d = normalize_doc(d)
         if not isinstance(d, dict):
             return d
+        annotations = d.get("annotations") or []
+        normalized = any(isinstance(a, dict) and str(a.get("bbox_format", "")).endswith("_norm")
+                         for a in annotations) if isinstance(annotations, list) else False
+        normalized = normalized or str((d.get("conventions") or {}).get("bbox_format", "")).endswith("_norm")
         need = [(k, spec) for k, spec in iter_named(d.get("cameras"))
-                if spec.get("width") is None and spec.get(
-                    "intrinsic", spec.get("K", spec.get("intrinsics"))) is not None]
+                if (spec.get("width") is None or spec.get("height") is None) and (normalized or spec.get(
+                    "intrinsic", spec.get("K", spec.get("intrinsics"))) is not None)]
         if not need:
             return d
         d = dict(d)
@@ -706,9 +803,31 @@ class Dataset:
                 from PIL import Image
                 with Image.open(io.BytesIO(self.store.read(name))) as im:
                     self._sizes[name] = im.size
-            except Exception:  # noqa: BLE001 - 读不了就当作没有尺寸，后面会报“缺少 width/height”
+            except Exception:  # noqa: BLE001 - 读不了就保留未知分辨率，投影时从实际图片补齐
                 return None
         return self._sizes[name]
+
+    def _with_timestamp_fallback(self, docs: list[dict], name: str) -> list[dict]:
+        """文档没写时间戳时用来源 JSON 文件名补齐，并明确换算为秒，不覆盖显式时间戳。"""
+        if not any(isinstance(doc, dict) and doc.get("timestamp") is None for doc in docs):
+            return docs
+        t = rig.stamp_of(name)
+        if t is None:
+            base = posixpath.splitext(posixpath.basename(name))[0]
+            if base.lower().endswith(".json"):
+                base = base[:-5]
+            t = rig.to_seconds_auto(base)
+        if t is None:
+            return docs
+        out = []
+        for doc in docs:
+            if not isinstance(doc, dict) or doc.get("timestamp") is not None:
+                out.append(doc)
+                continue
+            conv = merge_conventions(merge_conventions(DEFAULT_CONVENTIONS, doc.get("conventions")),
+                                     {"time_unit": "s"})
+            out.append(dict(doc, timestamp=t, conventions=conv))
+        return out
 
     def _canonical(self, name: str) -> list[dict]:
         def load():
@@ -716,6 +835,8 @@ class Dataset:
                 return [_image_frame_doc(name[len(IMAGE_FRAME):])]
             if name.startswith(RIG_FRAME):
                 return [self._rig_doc(name[len(RIG_FRAME):])]
+            if name.startswith(PAIR_FRAME):
+                return [_pair_frame_doc(name[len(PAIR_FRAME):])]
             if self.virtual is not None and name.startswith(self.virtual.prefix):
                 return [self.virtual.doc(int(name[len(self.virtual.prefix):]))]
             doc = self._raw_json(name)
@@ -723,11 +844,11 @@ class Dataset:
                 return automap.convert_coco(doc)
             ad = self._pick_adapter(doc)
             if not ad:
-                return [doc]
+                return self._with_timestamp_fallback([doc], name)
             docs = apply_adapter(doc, ad)
             if ad.get("inferred") and automap.role(ad) == "frames":
                 docs = self._merge_calib(self._attach_rig(docs, name), name)
-            return docs
+            return self._with_timestamp_fallback(docs, name)
         return self._docs.get(name, load)
 
     def _cache_key(self, only) -> str | None:
@@ -773,8 +894,21 @@ class Dataset:
         bad = {j for j, rs in by_json.items() if len(rs) >= 20 and all(dead(r) for r in rs)}
         if not bad or len(bad) == len(by_json):
             return refs
+        # 先解析帧里声明的图片：能唯一落到本地的 /remote/0.jpg 等不是无图日志。
         for j in sorted(bad):
-            self.skipped.append((j, f"{len(by_json[j])} 帧引用的图片都不在数据里，也没有点云，像是清单或日志，未作为帧"))
+            rows = by_json[j]
+            docs = self._canonical(j)
+            resolves = []
+            for r in rows:
+                try:
+                    f = parse_frame(docs[r.sub], tolerate_invalid=True)
+                    resolves.append(any(self.find_image(f, cam, j) for cam in f.cameras))
+                except Exception:  # noqa: BLE001
+                    resolves.append(False)
+            if any(resolves):
+                bad.remove(j)
+                continue
+            self.skipped.append((j, f"{len(rows)} 帧引用的图片都不在数据里，也没有点云，像是清单或日志，未作为帧"))
         return [r for r in refs if r.json_name not in bad]
 
     def _index(self, only: list[str] | None, workers: int | None) -> list[FrameRef]:
@@ -804,17 +938,24 @@ class Dataset:
             if it["name"] in referenced:
                 self.skipped.append((it["name"], "被 extends 引用的公共配置，不作为单独的帧"))
                 continue
+            if it.get("warnings"):
+                self.index_info.setdefault("scan_warnings", []).extend(it["warnings"])
             self.skipped.extend(tuple(s) for s in it["skipped"])
             refs.extend(FrameRef(**r) for r in it["frames"])
             used.update(it["used"])
         refs = self._drop_dangling(refs)
         if not refs and only is None and self.images:
+            # 标定按文件读取过，可能已经占用 basename 图片；回退建索引时清空这些探测性占用。
+            self._image_claims.clear()
             refs = self._rig_frames()
             if refs:
                 self.index_info["rig_only"] = True
             else:
-                refs = _image_frames(self.images)
-                self.index_info["image_only"] = True
+                refs = _image_frames(self.images, self.pointclouds)
+                if refs:
+                    self.index_info["image_only"] = not any(r.lidars for r in refs)
+                    if self.pointclouds and not self.index_info["image_only"]:
+                        self.index_info["timestamp_pairing"] = True
         else:
             unused = [n for n in self.images if n not in used]
             if unused:
@@ -849,7 +990,14 @@ class Dataset:
         d = self._canonical(ref.json_name)[ref.sub]
         base = "" if ref.json_name.startswith("@") else posixpath.dirname(ref.json_name)
         d = self.with_sizes(d, base, ref.json_name)
-        f = parse_frame(d, source=ref.json_name, base_dir=base)
+        if isinstance(d, dict) and d.get("timestamp") is None:
+            d = self._with_timestamp_fallback([d], ref.json_name)[0]
+        f = parse_frame(d, source=ref.json_name, base_dir=base, tolerate_invalid=True)
+        if len(f.cameras) == 1:
+            cam = next(iter(f.cameras))
+            for a in f.annotations:
+                if a.kind in ("box2d", "polyline2d", "polygon2d", "points2d") and a.camera is None:
+                    a.camera = cam
         f.frame_id = f.frame_id or ref.frame_id
         f.sequence = ref.sequence
         return f
@@ -922,25 +1070,67 @@ class Dataset:
         s = frame.cameras[cam]
         r = self.resolve(s.path, frame.base_dir) if s.path else None
         if r:
-            return r
-        if len(self.images) == 1:
-            return self.images[0]
-        r = self._match_by_stem(cam, source or frame.source)
+            return r  # 显式路径优先，不能被 basename 安全规则或其它相机占用规则拦截
+        source = source or frame.source
+        r = self._match_by_stem(cam, source, frame)
         if r:
             return r
-        same = [n for n in self.images if cam.lower() in n.lower()]
-        return same[0] if len(same) == 1 else None
+        if len(self.images) == 1:
+            r = self.images[0]
+            return self._claim_image(r, cam, frame, source)
+        hits = sorted((n for n in self.images if cam.lower() in n.lower()), key=self._image_rank)
+        same = [n for n in hits if not any(rig._RESULT_DIR.search(p) for p in n.lower().split("/")[:-1])]
+        if len(same) == 1:
+            r = same[0]
+            return self._claim_image(r, cam, frame, source)
+        if len(hits) == 1:
+            r = hits[0]
+            return self._claim_image(r, cam, frame, source)
+        return None
 
-    def _match_by_stem(self, cam: str, source: str | None) -> str | None:
-        """JSON 与图片同名（000123.json ↔ CAM_FRONT/000123.jpg）：同名图片唯一，或路径里含相机名的唯一。"""
+    def _claim_image(self, image: str, cam: str, frame: Frame | None, source: str | None) -> str | None:
+        """basename 匹配防止同帧一图多名；不同帧/序列允许复用，显式路径不经过这里。"""
+        if frame is None:
+            return image
+        claims = self._image_claims.setdefault(image, set())
+        # 索引阶段 Frame.frame_id 可能尚未补齐，用来源文件和文档序号共同标识当前帧。
+        key = (frame.frame_id, frame.sequence, source or frame.source, id(frame.raw))
+        claim = (cam, key)
+        if claim in claims:
+            return image
+        names: set[str] = set()
+        for c, k in claims:
+            if k == key:
+                names.add(c)
+        if names and cam not in names:
+            return None
+        claims.add(claim)
+        return image
+
+    def _image_rank(self, name: str) -> tuple:
+        parts = name.lower().split("/")[:-1]
+        derived = any(rig._RESULT_DIR.search(p) for p in parts)
+        return (derived, len(parts), name.lower())
+
+    def _match_by_stem(self, cam: str, source: str | None, frame: Frame | None = None) -> str | None:
+        """同名图片优先原始目录；只允许唯一图片，或相机标识唯一的同名图片。"""
         if not source or source.startswith("@"):
             return None
         stem = posixpath.splitext(posixpath.basename(source))[0].lower()
-        hits = [n for n in self._by_stem().get(stem, [])]
+        hits = sorted(self._by_stem().get(stem, []), key=self._image_rank)
+        raw = [n for n in hits if not any(rig._RESULT_DIR.search(p) for p in n.lower().split("/")[:-1])]
+        if len(raw) == 1:
+            r = raw[0]
+            return self._claim_image(r, cam, frame, source) if frame is not None else r
+        for candidates in (raw, hits):
+            named = [n for n in candidates if cam.lower() in n.lower()]
+            if len(named) == 1:
+                r = named[0]
+                return self._claim_image(r, cam, frame, source) if frame is not None else r
         if len(hits) == 1:
-            return hits[0]
-        named = [n for n in hits if cam.lower() in n.lower()]
-        return named[0] if len(named) == 1 else None
+            r = hits[0]
+            return self._claim_image(r, cam, frame, source) if frame is not None else r
+        return None
 
     def _by_stem(self) -> dict[str, list[str]]:
         if not hasattr(self, "_stems"):
@@ -982,6 +1172,68 @@ class Dataset:
             return self.pointclouds[0]
         raise FileNotFoundError(f"找不到雷达 {name} 的点云（JSON 中写的是 {s.path!r}）")
 
+    def projection_decision(self, idx: int, cam: str):
+        """返回当前序列实际使用的决策与序列级标定指纹。"""
+        from .autocalib import for_dataset
+        f = self.get_frame(idx)
+        ac = for_dataset(self)
+        fp = ac.fingerprint(f.sequence, cam)
+        dec = getattr(self, "decisions", None)
+        return (dec.get(fp) if dec is not None else None), fp
+
+    def projection_key(self, idx: int, cam: str, style, *, color_by: str, max_points: int, sync: bool,
+                       manual_delta: dict | None = None, camera_matrix=None, decision_snapshot=None, projection=None) -> tuple:
+        """缓存键包含实际点云文件、标定快照和几何筛选参数；纯绘制参数不使投影失效。"""
+        from .correction import camera_matrix_json, from_json as normalize_manual_delta
+        f = self.get_frame(idx)
+        delta = normalize_manual_delta(manual_delta)
+        matrix = camera_matrix_json(camera_matrix)
+        if delta is not None and matrix is not None:
+            raise ValueError("manual_delta 与 camera_matrix 预览不能同时提供")
+        # 标注轴向和已合并点云坐标系只在首次校验时推断，先让结果稳定再生成键。
+        self.annotation_yaw()
+        if projection is not None:
+            decision = projection.get("decision")
+            state = projection
+        else:
+            decision = decision_snapshot if decision_snapshot is not None else self.projection_decision(idx, cam)[0]
+            # 允许调用方只传决策快照；没有完整快照时保守地使用未确认状态。
+            state = {"decision": decision, "fix": decision.get("fix") if decision and decision.get("action") == "confirm" else None,
+                     "status": "confirmed" if decision and decision.get("action") in ("confirm", "keep_original") else None,
+                     "show_anyway": bool(decision and decision.get("action") == "show_anyway"),
+                     "corrected": bool(decision and decision.get("fix")), "refined": bool(decision and decision.get("fix")),
+                     "manual": bool(decision and decision.get("fix") and (decision["fix"].get("manual_delta") or decision["fix"].get("camera_matrix")))}
+        geom = {k: getattr(style, k) for k in ("near", "max_depth", "ego_filter")}
+        lidars = []
+        for n in f.lidars:
+            try:
+                lidars.append((n, self.lidar_name(f, n)))
+            except FileNotFoundError:
+                lidars.append((n, None))  # 缺文件也进入缓存键，让 overlay 返回提示而不是在这里 404
+        state_key = {k: state.get(k) for k in ("fingerprint", "sync", "status", "show_anyway", "fix", "manual",
+                                              "corrected", "refined", "decision")}
+        return (idx, cam, json.dumps(geom, sort_keys=True), color_by, max_points, bool(sync),
+                tuple(sorted(self._clouds_in_ann)), self._ann_yaw, tuple(sorted(lidars)),
+                json.dumps(state_key, sort_keys=True, ensure_ascii=False, default=str),
+                json.dumps(delta, sort_keys=True, ensure_ascii=False, default=str),
+                json.dumps(matrix.tolist(), separators=(",", ":")) if matrix is not None else None)
+
+    def projection_get(self, key: tuple):
+        from .projection import ProjectionCache
+        if not hasattr(self, "_projection_cache"):
+            with self._projection_lock:
+                if not hasattr(self, "_projection_cache"):
+                    self._projection_cache = ProjectionCache()
+        return self._projection_cache.get(key)
+
+    def projection_put(self, key: tuple, value) -> None:
+        from .projection import ProjectionCache
+        if not hasattr(self, "_projection_cache"):
+            with self._projection_lock:
+                if not hasattr(self, "_projection_cache"):
+                    self._projection_cache = ProjectionCache()
+        self._projection_cache.put(key, value)
+
     def load_lidar_ex(self, frame: Frame, name: str):
         """返回 (points[N,4], 原始逐点时间或 None)。"""
         fname = self.lidar_name(frame, name)
@@ -997,21 +1249,37 @@ class Dataset:
 
 IMAGE_FRAME = "@image:"
 RIG_FRAME = "@rig:"
+PAIR_FRAME = "@pair:"
 
 
 def _image_frame_doc(key: str) -> dict:
     cams = json.loads(key)
     stem = posixpath.splitext(posixpath.basename(next(iter(cams.values()))))[0]
-    return {"frame_id": stem, "cameras": {c: {"image": p} for c, p in cams.items()}}
+    return {"frame_id": stem, "timestamp": rig.stamp_of(next(iter(cams.values()))),
+            "cameras": {c: {"image": p} for c, p in cams.items()}}
 
 
-def _image_frames(images: list[str]) -> list[FrameRef]:
-    """没有任何可用 JSON 时，把图片本身当作帧浏览。
+def _pair_frame_doc(key: str) -> dict:
+    item = json.loads(key)
+    return {"frame_id": f"{item['timestamp']:.6f}", "timestamp": item["timestamp"],
+            "cameras": {item["camera"]: {"image": item["image"]}},
+            "lidars": {item["lidar"]: {"path": item["cloud"],
+                                       "extrinsic": {"translation": [0, 0, 0], "parent": "ego"}}}}
 
-    <序列>/<相机>/<帧>.jpg 这样的目录里，同一序列下同名的图片归为同一帧的多个相机；其他情况一张图一帧。
-    """
+
+def _image_frames(images: list[str], clouds: list[str] = ()) -> list[FrameRef]:
+    """没有可用 JSON 时，优先按时间戳一一配对图片和点云；其余图片按目录归组或逐张成帧。"""
+    pairs = [dict(p, camera=posixpath.basename(posixpath.dirname(p["image"])) or "camera",
+                  lidar=posixpath.basename(posixpath.dirname(p["cloud"])) or "lidar")
+             for p in (rig.pair_streams(images, list(clouds)) if clouds else [])]
+    refs = [FrameRef(PAIR_FRAME + json.dumps(p, ensure_ascii=False), 0, f"{p['timestamp']:.6f}",
+                     [p["camera"]], [p["lidar"]], posixpath.dirname(posixpath.dirname(p["image"])), p["timestamp"])
+            for p in pairs]
+    used = {p["image"] for p in pairs}
     groups: dict[tuple[str, str], dict[str, str]] = {}
     for n in images:
+        if n in used:
+            continue
         d = posixpath.dirname(n)
         cam = posixpath.basename(d) or "camera"
         key = (posixpath.dirname(d), posixpath.splitext(posixpath.basename(n))[0])
@@ -1019,11 +1287,11 @@ def _image_frames(images: list[str]) -> list[FrameRef]:
         if cam in g:
             g = groups.setdefault((d, n), {})
         g[cam] = n
-    refs = []
     for (seq, stem), cams in sorted(groups.items()):
         key = json.dumps(dict(sorted(cams.items())), ensure_ascii=False)
-        refs.append(FrameRef(IMAGE_FRAME + key, 0, stem, sorted(cams), [], seq))
-    return refs
+        t = rig.stamp_of(next(iter(cams.values())))
+        refs.append(FrameRef(IMAGE_FRAME + key, 0, stem, sorted(cams), [], seq, t))
+    return sorted(refs, key=lambda r: (r.timestamp is None, r.timestamp or 0.0, r.json_name))
 
 
 def rel_dir(f: Path, root: Path) -> str:

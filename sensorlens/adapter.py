@@ -179,8 +179,18 @@ def detect(doc, adapter: dict) -> bool:
 
 
 def looks_canonical(doc) -> bool:
-    return isinstance(doc, dict) and ("cameras" in doc or "lidars" in doc or isinstance(doc.get("image"), str)
-                                      or isinstance(doc.get("camera"), dict))
+    if not isinstance(doc, dict):
+        return False
+    if "cameras" in doc or "lidars" in doc:
+        return True
+    if not (isinstance(doc.get("image"), str) or isinstance(doc.get("camera"), dict)):
+        return False
+    # 单图简写只接受标准帧字段；带 objects/lane_lines/framename 等未知结构时交给自动识别，
+    # 否则 normalize_doc 会把图片以外的数据原样留下，却没有映射成 annotations/timestamp。
+    allowed = {"image", "camera", "frameid", "timestamp", "sequence", "scene", "egopose", "conventions",
+               "annotations", "width", "height", "intrinsic", "intrinsics", "k", "extrinsic", "extrinsics",
+               "name", "distortion", "model", "cameramodel", "maxfovdeg", "pointtime", "dims", "path", "file"}
+    return all(re.sub(r"[^a-z0-9]", "", str(k).lower()) in allowed for k in doc)
 
 
 def load_adapters(folder: str | Path) -> dict[str, dict]:

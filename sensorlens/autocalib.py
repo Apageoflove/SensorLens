@@ -38,6 +38,7 @@ WEAK_RATIO = 1.5
 STATUS_TEXT = {"verified": "标定已验证", "unverified": "无法自动验证", "suspect": "标定与图像不吻合",
                "unchecked": "未校验", "confirmed": "已人工确认"}
 GROUP_WORKERS = 4
+_UNSET = object()
 
 
 def rot_deg(d) -> np.ndarray:
@@ -352,14 +353,21 @@ class AutoCalib:
             return res
 
     def fingerprint(self, sequence: str, cam: str) -> str | None:
+        """按“序列 + 相机”返回稳定指纹，而不是先到的帧指纹。"""
         key = (sequence, cam)
-        if key not in self._fps:
-            idx = next((i for i, r in enumerate(self.ds.frames) if r.sequence == sequence and cam in r.cameras), None)
+        with self._lock:
+            if key in self._fps:
+                return self._fps[key]
+            rows = [i for i, r in enumerate(self.ds.frames)
+                    if r.sequence == sequence and cam in r.cameras and not r.missing]
+            idx = rows[0] if rows else next(
+                (i for i, r in enumerate(self.ds.frames) if r.sequence == sequence and cam in r.cameras), None)
             try:
-                self._fps[key] = fingerprint(self.ds.get_frame(idx), cam) if idx is not None else None
+                fp = fingerprint(self.ds.get_frame(idx), cam) if idx is not None else None
             except Exception:  # noqa: BLE001
-                self._fps[key] = None
-        return self._fps[key]
+                fp = None
+            self._fps[key] = fp
+            return fp
 
     def automatic(self, sequence: str, cam: str, sync: bool = True) -> dict:
         g = self._group(sequence, sync)
@@ -367,15 +375,21 @@ class AutoCalib:
             g[cam] = solve(self.ds, sequence, cam, sync)
         return g[cam]
 
-    def get(self, sequence: str, cam: str, sync: bool = True) -> dict:
+    def get(self, sequence: str, cam: str, sync: bool = True, *, decision=_UNSET) -> dict:
         dec = getattr(self.ds, "decisions", None)
-        rec = dec.get(self.fingerprint(sequence, cam)) if dec is not None else None
+        if decision is _UNSET:
+            rec = dec.get(self.fingerprint(sequence, cam)) if dec is not None else None
+        else:
+            rec = decision
         if rec and rec["action"] in ("confirm", "keep_original"):
             fix = rec.get("fix") if rec["action"] == "confirm" else None
             where = "你在本批次" if rec["origin"] == "batch" else f"沿用你在批次「{rec.get('batch') or '?'}」中"
             what = "确认的投影（含当时的自动修正）" if fix else "确认的原始外参"
+            what = "确认的手动修正投影" if fix and (fix.get("manual_delta") or fix.get("camera_matrix")) else what
             return {"sequence": sequence, "camera": cam, "status": "confirmed", "corrected": bool(fix),
-                    "refined": bool(fix and fix.get("delta_deg")), "method": None, "frames_used": [],
+                    "refined": bool(fix and (fix.get("delta_deg") or fix.get("manual_delta") or fix.get("camera_matrix"))),
+                    "manual": bool(fix and (fix.get("manual_delta") or fix.get("camera_matrix"))),
+                    "method": None, "frames_used": [],
                     "changes": [], "delta_deg": (fix or {}).get("delta_deg"), "fix": fix, "problems": [],
                     "score": None, "decision": rec,
                     "message": f"{where}{rec.get('time', '')} {what}"
@@ -409,7 +423,7 @@ def public(r: dict | None) -> dict | None:
     if r is None:
         return None
     keys = ("status", "corrected", "refined", "method", "frames_used", "changes", "delta_deg", "message", "score",
-            "problems", "conflict", "show_anyway", "overruled")
+            "problems", "conflict", "show_anyway", "overruled", "manual", "preview")
     out = {k: r.get(k) for k in keys} | {"title": STATUS_TEXT.get(r["status"], r["status"])}
     rec = r.get("decision")
     out["decision"] = {k: rec.get(k) for k in ("action", "origin", "batch", "time")} if rec else None

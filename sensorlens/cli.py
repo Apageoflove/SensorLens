@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .adapter import load_adapters
 from .dataset import Dataset, open_dataset, parse_frame_spec
+from .pointstyle import PointStyle
 
 ROOT = Path(os.environ.get("SENSORLENS_RES") or Path(__file__).resolve().parent.parent)
 _ds: Dataset | None = None
@@ -42,14 +43,34 @@ def _safe_name(s: str) -> str:
 
 def _render_job(args):
     from .render import render_png
-    i, cam, out_dir, point_size, style = args
+    i, cam, out_dir, style = args
     f = _ds.get_frame(i)
     name = _safe_name(f"{i:06d}_{f.frame_id or str(i)}_{cam}") + ".jpg"
     try:
-        (Path(out_dir) / name).write_bytes(render_png(_ds, f, cam, point_size=point_size, sync=_sync, **style))
+        (Path(out_dir) / name).write_bytes(render_png(_ds, f, cam, sync=_sync, style=style))
         return name, None
     except Exception as e:  # noqa: BLE001
         return name, str(e)
+
+
+def _point_style_args(p, *, allow_shading: bool = True) -> None:
+    """屏幕、导出和 CLI 共用默认值；仅 render 开放像素级控制。"""
+    group = p.add_argument_group("点云样式")
+    group.add_argument("--point-size", type=int, choices=range(9), default=PointStyle.size,
+                       help="点大小 0~8；0 为按输出分辨率自动选择")
+    if allow_shading:
+        group.add_argument("--alpha", type=float, default=PointStyle.alpha, help="点云不透明度 0~1")
+        group.add_argument("--density", type=float, default=PointStyle.density, help="画出的点比例 0~1")
+        group.add_argument("--tone", choices=["soft", "vivid", "mono"], default=PointStyle.tone, help="点云色调")
+        group.add_argument("--cmap", choices=["turbo", "viridis", "gray"], default=PointStyle.cmap, help="点云色表")
+        group.add_argument("--depth-scale", choices=["linear", "sqrt", "log"], default=PointStyle.depth_scale,
+                           help="深度映射")
+    group.add_argument("--near", type=float, default=PointStyle.near, help="近裁剪距离（米）")
+    group.add_argument("--max-depth", type=float, default=PointStyle.max_depth,
+                       help="远裁剪距离（米）；<=0 表示不限")
+    group.add_argument("--no-ego-filter", action="store_true", help="保留自车框内的点")
+    group.add_argument("--farthest", dest="zbuffer", action="store_false", default=PointStyle.zbuffer,
+                       help="同像素保留最远点，用于检查遮挡")
 
 
 def _check_job(args):
@@ -89,11 +110,8 @@ def main(argv=None) -> int:
         p.add_argument("--cameras", default="", help="逗号分隔，默认全部")
         p.add_argument("--no-sync", action="store_true", help="关闭时间同步和运动去畸变")
         p.add_argument("--cache", default="", help="索引缓存文件，大数据集重复处理时可跳过扫描")
-        if name == "render":
-            p.add_argument("--point-size", type=int, default=2)
-            p.add_argument("--alpha", type=float, default=0.45, help="点云不透明度 0~1")
-            p.add_argument("--density", type=float, default=0.5, help="画出的点比例 0~1")
-            p.add_argument("--tone", choices=["soft", "vivid", "mono"], default="soft", help="点云色调")
+        if name in ("render", "export"):
+            _point_style_args(p)
         if name == "stitch":
             p.add_argument("--target", default="ego", choices=["ego", "world"])
             p.add_argument("--voxel", type=float, default=0.05)
@@ -109,6 +127,15 @@ def main(argv=None) -> int:
         print(generate(args.out, n_frames=args.frames))
         return 0
 
+    point_style = PointStyle(size=args.point_size, alpha=args.alpha, density=args.density, tone=args.tone,
+                             cmap=args.cmap, depth_scale=args.depth_scale, near=args.near, max_depth=args.max_depth,
+                             ego_filter=not args.no_ego_filter, zbuffer=args.zbuffer) if args.cmd in ("render", "export") else None
+    if point_style is not None:
+        try:
+            point_style.validate()
+        except ValueError as e:
+            ap.error(str(e))
+
     t0 = time.time()
     ds = _open(args.input, args.adapter, cache=args.cache)
     for n, why in ds.skipped:
@@ -120,7 +147,8 @@ def main(argv=None) -> int:
 
     if args.cmd == "export":
         from .export import KINDS, ExportJob
-        job = ExportJob(ds, Path(args.out), idx, cams or None, KINDS, {}, not args.no_sync, None)
+        style = point_style.as_dict() | {"lidars": True, "annotations": True, "color_by": "depth"}
+        job = ExportJob(ds, Path(args.out), idx, cams or None, KINDS, style, not args.no_sync, None)
         job.run()
         print(f"{job.state}：写出 {job.counts['written']} 个文件，跳过 {job.counts['skipped']}，"
               f"失败 {job.counts['failed']}，报告 {Path(args.out) / 'report.csv'}")
@@ -148,8 +176,7 @@ def main(argv=None) -> int:
     if args.cmd == "render":
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
-        style = {"alpha": args.alpha, "density": args.density, "tone": args.tone}
-        jobs = [(i, c, str(out), args.point_size, style) for i, c in jobs]
+        jobs = [(i, c, str(out), point_style) for i, c in jobs]
         errors = 0
         for k, (name, err) in enumerate(_run_pool(ds, args, _render_job, jobs, args.workers), 1):
             if err:

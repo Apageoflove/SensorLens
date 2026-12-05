@@ -41,7 +41,7 @@ CONVENTION_CHOICES = {
     "box_axes": ("auto", "flu", "rdf"),
     "box_origin": ("center", "bottom"),
     "time_unit": ("auto", "s", "ms", "us", "ns"),
-    "bbox_format": ("xyxy", "xywh", "cxcywh"),
+    "bbox_format": ("xyxy", "xywh", "cxcywh", "xyxy_norm", "xywh_norm", "cxcywh_norm"),
 }
 
 # 别名按约定键区分：同一个词在不同键下含义不同（如 flu 对 camera_axes 是机体系，对 box_axes 是框坐标轴）
@@ -53,7 +53,11 @@ _ALIASES_BY_KEY = {
     "pose_direction": {"ego2world": "ego_to_world", "world2ego": "world_to_ego"},
     "camera_axes": {"ros": "ros_body", "flu": "ros_body", "body": "ros_body", "optical": "opencv", "rdf": "opencv"},
     "time_unit": {"sec": "s", "seconds": "s", "msec": "ms", "usec": "us", "nsec": "ns"},
-    "bbox_format": {"ltrb": "xyxy", "x1y1x2y2": "xyxy", "ltwh": "xywh", "coco": "xywh", "yolo": "cxcywh"},
+    "bbox_format": {"ltrb": "xyxy", "x1y1x2y2": "xyxy", "ltwh": "xywh", "coco": "xywh", "yolo": "cxcywh",
+                    "normalized_xyxy": "xyxy_norm", "xyxy_normalized": "xyxy_norm", "norm_xyxy": "xyxy_norm",
+                    "normalized_xywh": "xywh_norm", "xywh_normalized": "xywh_norm", "norm_xywh": "xywh_norm",
+                    "normalized_cxcywh": "cxcywh_norm", "cxcywh_normalized": "cxcywh_norm",
+                    "norm_cxcywh": "cxcywh_norm"},
     "box_axes": {"kitti": "rdf", "camera": "rdf", "opencv": "rdf", "ego": "flu", "lidar": "flu"},
     "euler_order": {"rpy": "zyx"},
 }
@@ -235,7 +239,7 @@ def parse_extrinsic(spec, conv: dict, is_camera: bool, force: dict | None = None
     return T, str(parent), local
 
 
-def parse_intrinsic(v, what: str = "intrinsic") -> tuple[np.ndarray, np.ndarray | None]:
+def parse_intrinsic(v, what: str = "intrinsic", order: str = "row") -> tuple[np.ndarray, np.ndarray | None]:
     """返回 (K, T_pre)。给的是 3x4 投影矩阵 P = K [R | t] 时，拆出 K 和投影前的变换 [R | t]
     （例如 KITTI 的 P2 含有相对 cam0 的基线平移，直接取前 3 列会丢掉这部分）。"""
     if v is None:
@@ -248,13 +252,13 @@ def parse_intrinsic(v, what: str = "intrinsic") -> tuple[np.ndarray, np.ndarray 
             return K, None
         mk = next((k for k in ("K", "P", "matrix", "camera_matrix", "projection") if k in v), None)
         if mk:
-            return parse_intrinsic(v[mk], what)
+            return parse_intrinsic(v[mk], what, order)
         raise SchemaError(f"{what}: 需要 fx/fy/cx/cy、3x3 内参矩阵或 3x4 投影矩阵")
     a = _arr(v, what).reshape(-1)
     if a.size == 4:
         fx, fy, cx, cy = a
         return np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]]), None
-    M = parse_matrix(v, "row", what)
+    M = parse_matrix(v, order, what)
     if M.shape == (4, 4):
         M = M[:3]
     if M.shape == (3, 3):
@@ -286,6 +290,8 @@ _MODEL_ALIASES = {
 
 def parse_distortion(v, cam_spec: dict) -> tuple[str, np.ndarray]:
     model = cam_spec.get("model") or cam_spec.get("camera_model")
+    if _flag(cam_spec.get("fish")):
+        model = "fisheye"
     coeffs = []
     if isinstance(v, dict):
         model = v.get("model", v.get("type", model))
@@ -365,17 +371,27 @@ _KIND_ALIASES = {"box": "box3d", "box3d": "box3d", "cuboid": "box3d", "bbox3d": 
 
 
 _ANN_KEYS = {"type", "label", "category", "color", "id", "frame", "center", "size", "yaw", "rotation", "rotation_y", "points",
-             "bbox", "bbox_format", "camera", "attributes"}
+             "points_dims", "points_ndim", "bbox", "bbox_format", "camera", "attributes"}
 
 
-def _bbox_xyxy(b, fmt: str, what: str) -> np.ndarray:
+def _known_size(size: tuple[int, int] | None) -> bool:
+    return size is not None and size[0] is not None and size[1] is not None and size[0] > 0 and size[1] > 0
+
+
+def _bbox_xyxy(b, fmt: str, what: str, size: tuple[int, int] | None = None) -> np.ndarray:
     b = _arr(b, what).reshape(-1)
     if b.size != 4:
         raise SchemaError(f"{what} 需要 4 个数")
-    if fmt == "xywh":
+    normalized = fmt.endswith("_norm")
+    base = fmt.removesuffix("_norm")
+    if normalized and not _known_size(size):
+        raise SchemaError(f"{what} 是归一化坐标，需要已知图像宽高才能转换成像素")
+    if base == "xywh":
         b = np.array([b[0], b[1], b[0] + b[2], b[1] + b[3]])
-    elif fmt == "cxcywh":
+    elif base == "cxcywh":
         b = np.array([b[0] - b[2] / 2, b[1] - b[3] / 2, b[0] + b[2] / 2, b[1] + b[3] / 2])
+    if normalized:
+        b = b * np.array([size[0], size[1], size[0], size[1]])
     return b
 
 
@@ -389,35 +405,85 @@ def _rot_y(a: float) -> np.ndarray:
     return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
 
 
-def parse_annotation(a: dict, conv: dict, what: str, camera_frames: frozenset = frozenset()) -> Annotation:
-    raw_kind = a.get("type", "box3d" if "center" in a else "box2d" if "bbox" in a else "polyline")
+def _transpose_points(pts: np.ndarray, what: str, ndim: int, source_ndim: int | None = None) -> np.ndarray:
+    """按标注维度解释点阵；只转置明确无歧义的 [2,N]/[3,N]，方形点阵保持原样。"""
+    if pts.ndim != 2:
+        raise SchemaError(f"{what} 应为二维点阵，实际 {pts.shape}")
+    if source_ndim is None:
+        # 3D 标注历史上允许 [N,2]（z 补 0）和转置的 [2,N]；只有 2x3/3x2 无法区分是二维还是三维。
+        if ndim == 3 and pts.shape in ((2, 3), (3, 2)):
+            raise SchemaError(f"{what} 的 {pts.shape} 点阵维度有歧义，请用 points_dims=2 或 3 明确源维度")
+        if pts.shape[1] in (2, 3):
+            source_ndim = pts.shape[1]
+        elif pts.shape[0] in (2, 3) and pts.shape[1] != pts.shape[0]:
+            source_ndim = pts.shape[0]
+        else:
+            source_ndim = ndim
+    if pts.size == 0:
+        return np.zeros((0, source_ndim))
+    if pts.shape[1] == source_ndim:
+        return pts
+    if pts.shape[0] == source_ndim and pts.shape[1] != pts.shape[0]:
+        return pts.T
+    # 3D 标注允许 [N,2]（z 补 0）；显式 points_dims=3 时可正确读取转置的两点三维几何。
+    if source_ndim == 2 and ndim == 3 and pts.shape[1] == 2:
+        return pts
+    raise SchemaError(f"{what} 应为 [N,{source_ndim}] 或明确转置的 [{source_ndim},N]，实际 {pts.shape}")
+
+
+def parse_annotation(a: dict, conv: dict, what: str, camera_frames: dict[str, Sensor] | frozenset = frozenset(),
+                     image_size: tuple[int, int] | None = None) -> Annotation:
+    raw_kind = a.get("type") or ("box3d" if "center" in a else "box2d" if "bbox" in a else "polyline")
     kind = _KIND_ALIASES.get(str(raw_kind).lower())
     if kind is None:
         raise SchemaError(f"{what}: 未知标注类型 {raw_kind!r}")
+    source_ndim = a.get("points_dims", a.get("points_ndim"))
+    if source_ndim not in (None, 2, 3):
+        raise SchemaError(f"{what}.points_dims 只能是 2 或 3")
     label = str(a.get("label", a.get("category", "")) or "")
     attrs = {k: v for k, v in a.items() if k not in _ANN_KEYS and isinstance(v, (str, int, float, bool))}
+    if _flag(a.get("empty")) or (kind not in ("box2d", "box3d") and np.size(a.get("points", [])) == 0):
+        attrs["empty"] = True
     if isinstance(a.get("attributes"), dict):
         attrs.update({k: v for k, v in a["attributes"].items() if isinstance(v, (str, int, float, bool))})
     common = dict(label=label, color=a.get("color"), id=None if a.get("id") is None else str(a["id"]), attrs=attrs)
     if kind in KINDS_2D:
         cam = a.get("camera")
+        cam_size = image_size
+        if isinstance(camera_frames, dict) and cam in camera_frames:
+            cam_size = (camera_frames[cam].width, camera_frames[cam].height)
+        if attrs.get("empty") is True:
+            return Annotation(kind=kind, frame="image", points=np.zeros((0, 2)),
+                              camera=None if cam is None else str(cam), **common)
         if kind == "box2d":
             if "bbox" in a:
                 fmt = _alias("bbox_format", a.get("bbox_format", conv["bbox_format"]))
                 if fmt not in CONVENTION_CHOICES["bbox_format"]:
                     raise SchemaError(f"{what}.bbox_format 可选 {CONVENTION_CHOICES['bbox_format']}")
-                x1, y1, x2, y2 = _bbox_xyxy(a["bbox"], fmt, f"{what}.bbox")
+                if fmt.endswith("_norm") and not _known_size(cam_size):
+                    unresolved = dict(common)
+                    unresolved["attrs"] = {**common["attrs"], "bbox_format": fmt, "bbox": a["bbox"],
+                                           "unresolved": "normalized_bbox_without_image_size"}
+                    return Annotation(kind=kind, frame="image", points=np.zeros((0, 2)),
+                                      camera=None if cam is None else str(cam), **unresolved)
+                x1, y1, x2, y2 = _bbox_xyxy(a["bbox"], fmt, f"{what}.bbox", cam_size)
             else:
-                p = _arr(a.get("points"), f"{what}.points").reshape(-1, 2)
+                p = _arr(a.get("points"), f"{what}.points")
+                p = _transpose_points(p, f"{what}.points", 2, source_ndim)
+                if len(p) == 0:
+                    raise SchemaError(f"{what}.points 没有有效像素坐标")
                 (x1, y1), (x2, y2) = p.min(axis=0), p.max(axis=0)
             pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float64)
         else:
             pts = _arr(a.get("points"), f"{what}.points")
-            if pts.ndim != 2 or pts.shape[1] < 2 or len(pts) == 0:
-                raise SchemaError(f"{what}.points 应为 [N,2] 像素坐标")
+            pts = _transpose_points(pts, f"{what}.points", 2, source_ndim)
+            if pts.shape[1] < 2:
+                raise SchemaError(f"{what}.points 至少需要 2 列")
             pts = pts[:, :2]
         return Annotation(kind=kind, frame="image", points=pts, camera=None if cam is None else str(cam), **common)
     frame = str(a.get("frame", "ego"))
+    if attrs.get("empty") is True:
+        return Annotation(kind=kind, frame=frame, points=np.zeros((0, 3)), **common)
     if kind == "box3d":
         center = _vec3(a.get("center"), f"{what}.center")
         s = a.get("size")
@@ -449,9 +515,10 @@ def parse_annotation(a: dict, conv: dict, what: str, camera_frames: frozenset = 
             center = center + R @ np.array([0.0, 0.0, s[2] / 2])
         return Annotation(kind="box3d", frame=frame, points=box_corners(center, s, R), edges=BOX_EDGES, **common)
     pts = _arr(a.get("points"), f"{what}.points")
-    if pts.ndim != 2 or pts.shape[1] not in (2, 3) or len(pts) == 0:
-        raise SchemaError(f"{what}.points 应为 [N,2] 或 [N,3]")
-    if pts.shape[1] == 2:
+    pts = _transpose_points(pts, f"{what}.points", 3, source_ndim)
+    if len(pts) == 0:
+        pts = np.zeros((0, 3))
+    elif pts.shape[1] == 2:
         pts = np.concatenate([pts, np.zeros((len(pts), 1))], axis=1)
     return Annotation(kind=kind, frame=frame, points=pts, **common)
 
@@ -469,6 +536,7 @@ class Frame:
     base_dir: str = ""
     sequence: str = ""
     raw: dict = field(default_factory=dict, repr=False)
+    warnings: list[str] = field(default_factory=list, repr=False)
 
     @property
     def sensors(self) -> dict[str, Sensor]:
@@ -521,6 +589,38 @@ def sensor_names(doc: dict, key: str) -> list[str]:
     return [str(spec.get("name", k)) for k, spec in iter_named(normalize_doc(doc).get(key))]
 
 
+def _n(k) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(k).lower())
+
+
+def _flag(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)) and v in (0, 1):
+        return bool(v)
+    return isinstance(v, str) and v.strip().lower() in ("true", "yes", "1", "on")
+
+
+def _camera_spec(spec: dict) -> dict:
+    """保留内参字典里的畸变字段；rowMajor 只在该相机上生效，不改变全局矩阵约定。"""
+    out = dict(spec)
+    intr = spec.get("intrinsic", spec.get("K", spec.get("intrinsics")))
+    if isinstance(intr, dict):
+        explicit = intr.get("distortion", intr.get("dist_coeffs"))
+        if explicit is not None:
+            out.setdefault("distortion", explicit)
+        else:
+            nk = {_n(k): k for k in intr}
+            if any(x in nk for x in ("k1", "k2", "k3", "k4", "p1", "p2")):
+                out.setdefault("distortion", {k: intr[nk[k]] for k in ("k1", "k2", "k3", "k4", "p1", "p2")
+                                             if k in nk})
+    if "rowMajor" in spec:
+        out["matrix_order"] = "row" if _flag(spec["rowMajor"]) else "col"
+    elif "row_major" in spec:
+        out["matrix_order"] = "row" if _flag(spec["row_major"]) else "col"
+    return out
+
+
 def _pose(spec, conv: dict, what: str) -> np.ndarray:
     pconv = merge_conventions(conv, {k: spec[k] for k in ("quat_order", "pose_direction", "matrix_order")
                                      if isinstance(spec, dict) and k in spec})
@@ -528,25 +628,37 @@ def _pose(spec, conv: dict, what: str) -> np.ndarray:
     return inv_T(T) if pconv["pose_direction"] == "world_to_ego" else T
 
 
-def parse_frame(doc: dict, source: str = "", base_dir: str = "", default_conventions: dict | None = None) -> Frame:
+def parse_frame(doc: dict, source: str = "", base_dir: str = "", default_conventions: dict | None = None,
+                warnings: list[str] | None = None, tolerate_invalid: bool = False) -> Frame:
     doc = normalize_doc(doc)
     if not isinstance(doc, dict):
         raise SchemaError("帧数据应为 JSON 对象")
+    notes = warnings if warnings is not None else []
     conv = merge_conventions(merge_conventions(DEFAULT_CONVENTIONS, default_conventions), doc.get("conventions"))
     tunit = conv["time_unit"]
     cameras: dict[str, Sensor] = {}
     lidars: dict[str, Sensor] = {}
     for kind, key, out in (("camera", "cameras", cameras), ("lidar", "lidars", lidars)):
-        for k, spec in iter_named(doc.get(key)):
+        try:
+            named_sensors = iter_named(doc.get(key))
+        except SchemaError:
+            if not tolerate_invalid:
+                raise
+            notes.append(f"{key} 结构无效，已忽略该传感器节")
+            continue
+        for k, spec in named_sensors:
             name = str(spec.get("name", k or ""))
             what = f"{key}[{name}]"
             if not name:
                 raise SchemaError(f"{key} 中有传感器缺少 name")
             if name in RESERVED_FRAMES or name in cameras or name in lidars:
                 raise SchemaError(f"{what}: 名字重复或与保留坐标系 ego/world/image 冲突")
+            spec = _camera_spec(spec) if kind == "camera" else spec
             sconv = merge_conventions(conv, spec.get("conventions")) if spec.get("conventions") else conv
             if "time_unit" in spec:
                 sconv = merge_conventions(sconv, {"time_unit": spec["time_unit"]})
+            if "matrix_order" in spec:
+                sconv = merge_conventions(sconv, {"matrix_order": spec["matrix_order"]})
             ext = spec.get("extrinsic", spec.get("extrinsics"))
             if ext is None and kind == "lidar":
                 raise SchemaError(f"{what}.extrinsic 缺失")
@@ -566,9 +678,7 @@ def parse_frame(doc: dict, source: str = "", base_dir: str = "", default_convent
                         raise SchemaError(f"{what}: width/height 不是整数") from e
                 intr = spec.get("intrinsic", spec.get("K", spec.get("intrinsics")))
                 if intr is not None:
-                    if s.width is None:
-                        raise SchemaError(f"{what}: 有内参时必须给出 width/height（内参对应的分辨率）")
-                    K, T_pre = parse_intrinsic(intr, f"{what}.intrinsic")
+                    K, T_pre = parse_intrinsic(intr, f"{what}.intrinsic", sconv["matrix_order"])
                     if K[0, 0] <= 0 or K[1, 1] <= 0:
                         raise SchemaError(f"{what}.intrinsic: fx/fy 必须为正（为 0 通常表示未标定）")
                     model, coeffs = parse_distortion(spec.get("distortion"), spec)
@@ -582,12 +692,39 @@ def parse_frame(doc: dict, source: str = "", base_dir: str = "", default_convent
                 s.point_time = pt if isinstance(pt, dict) else ({"column": int(pt)} if isinstance(pt, int) else None)
             out[name] = s
     T_world_ego = _pose(doc["ego_pose"], conv, "ego_pose") if doc.get("ego_pose") is not None else None
-    cam_frames = frozenset(cameras)
-    anns = [parse_annotation(a, conv, f"annotations[{i}]", cam_frames) for i, a in enumerate(doc.get("annotations") or [])]
+    cam_frames = {name: s for name, s in cameras.items()}
+    single_size = next(((s.width, s.height) for s in cameras.values()), None) if len(cameras) == 1 else None
+    anns, empty_anns = [], 0
+    for i, a in enumerate(doc.get("annotations") or []):
+        if not isinstance(a, dict):
+            if tolerate_invalid:
+                notes.append(f"annotations[{i}] 不是对象，已跳过该项并保留其余标注")
+                continue
+            raise SchemaError(f"annotations[{i}] 应为对象")
+        try:
+            parsed = parse_annotation(a, conv, f"annotations[{i}]", cam_frames, image_size=single_size)
+        except (SchemaError, ValueError, TypeError):
+            if not tolerate_invalid:
+                raise
+            notes.append(f"annotations[{i}] 无效，已跳过该项并保留其余标注")
+            continue
+        if parsed.attrs.get("empty") is True:
+            empty_anns += 1
+        anns.append(parsed)
     for i, a in enumerate(anns):
         if a.camera is not None and a.camera not in cameras:
-            raise SchemaError(f"annotations[{i}]: 相机 {a.camera!r} 不存在，可用: {list(cameras)}")
+            msg = f"annotations[{i}]: 相机 {a.camera!r} 不存在，可用: {list(cameras)}"
+            if not tolerate_invalid:
+                raise SchemaError(msg)
+            notes.append(msg + "，已保留该项但无法确定投影图像")
+            a.attrs["unresolved"] = "unknown_camera"
+    unresolved = sum(a.attrs.get("unresolved") == "normalized_bbox_without_image_size" for a in anns)
+    if empty_anns:
+        notes.append(f"{empty_anns} 个标注项没有有效点/几何，保留为空项，不丢弃其余标注")
+    if unresolved:
+        notes.append(f"{unresolved} 个归一化 2D 框缺少图像宽高，保留原始坐标和格式，未换算像素")
     seq = doc.get("sequence", doc.get("scene"))
     return Frame(frame_id=str(doc.get("frame_id", "")), timestamp=to_seconds(doc.get("timestamp"), tunit),
                  cameras=cameras, lidars=lidars, T_world_ego=T_world_ego, annotations=anns, conventions=conv,
-                 source=source, base_dir=base_dir, sequence="" if seq is None else str(seq), raw=doc)
+                 source=source, base_dir=base_dir, sequence="" if seq is None else str(seq), raw=doc,
+                 warnings=notes)

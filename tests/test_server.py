@@ -1,4 +1,5 @@
 import json
+from urllib.parse import unquote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -35,6 +36,16 @@ def test_upload_zip_and_endpoints(client, demo_root):
     ov = client.get(f"{base}/overlay/CAM_FRONT?color_by=intensity").json()
     assert len(ov["points"]["u"]) > 1000 and ov["annotations"]
     assert client.get(f"{base}/render/CAM_LEFT").status_code == 200
+    summary = client.get(f"{base}/overlay/CAM_FRONT?color_by=intensity&include_points=false").json()
+    assert summary["points"]["has_points"] and summary["points"]["count"] > 1000
+    assert not {"u", "v", "depth", "value"} & summary["points"].keys()
+    layer = client.get(f"{base}/point_layer/CAM_FRONT?width=320&point_size=1&alpha=0.68&density=0.3")
+    assert layer.status_code == 200, layer.text
+    assert layer.headers["content-type"] == "image/png" and layer.content[:4] == b"\x89PNG"
+    from urllib.parse import unquote
+    point_style = json.loads(unquote(layer.headers["x-point-style"]))
+    assert point_style["cmap"] == "turbo" and len(point_style["ramp"]) == 17
+    assert client.post(f"{base}/point_layer/CAM_FRONT").status_code == 405
     assert client.get(f"{base}/calibcheck/CAM_FRONT").json()["verdict"] == "ok"
     bev = client.get(f"/api/sessions/{sid}/bev?frames=0-2&target=world")
     assert bev.status_code == 200 and bev.content[:4] == b"\x89PNG"
@@ -95,6 +106,21 @@ def test_image_only_upload(client, demo_root):
     sc = client.get(f"/api/sessions/{sid}/scene?frames=0").json()
     assert sc["annotations"] == [] and not sc["has_lidar"]
     assert client.get(f"/api/sessions/{sid}/cloud.bin?frames=0").headers["x-point-count"] == "0"
+    base = f"/api/sessions/{sid}/frames/0/point_layer/{cam}"
+    empty = client.get(base)
+    assert empty.status_code == 204
+    assert json.loads(unquote(empty.headers["x-point-style"]))["ramp"]
+    assert client.get(base + "?lidar=false").status_code == 204
+    assert client.get(base + "?alpha=0").status_code == 204
+    for max_depth in (0, -1):
+        unlimited = client.get(base + f"?max_depth={max_depth}")
+        assert unlimited.status_code == 204
+        assert json.loads(unquote(unlimited.headers["x-point-style"]))["max_depth"] == max_depth
+    assert client.get(base + "?near=2&max_depth=1").status_code == 400
+    assert client.get(f"/api/sessions/{sid}/frames/999/point_layer/{cam}").status_code == 404
+    assert client.get(f"/api/sessions/{sid}/frames/0/point_layer/MISSING").status_code == 404
+    assert client.get(f"/api/sessions/{'0' * 32}/frames/0/point_layer/{cam}").status_code == 404
+    assert client.get(base + "?alpha=nan").status_code == 422
 
 
 def test_local_folder_session_and_append(client, demo_root, tmp_path):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import io
 import os
 import re
 import secrets
@@ -12,11 +13,12 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import quote
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -25,13 +27,17 @@ from . import archives
 from .adapter import load_adapters
 from .calibcheck import check_camera
 from .categories import load_categories
+from .correction import (camera_matrix_json, confirmed_fix, confirmed_matrix, from_json as manual_delta_json,
+                         projection_snapshot)
 from .autocalib import for_dataset, public
 from .dataset import Dataset, open_dataset, parse_frame_spec
 from .decisions import ACTIONS as DECISION_ACTIONS, Decisions
 from .export import KINDS as EXPORT_KINDS, ExportJob
 from .integrity import ImageCorrupt
 from .plan import viz_plan
+from .pointstyle import PointStyle
 from .pointcloud import write_ply
+from .screen import pixel_layer
 from .render import (annotations_in, bev_png, filter_groups, overlay, overlay_to_json, render_png, scene_frames,
                      stitch)
 from .schema import SchemaError
@@ -47,17 +53,18 @@ WEB = RES / "web"
 SAMPLES = RES / "samples"
 ADAPTERS_DIR = RES / "adapters"
 USER_ADAPTERS_DIR = DATA / "adapters"
+CONVERSION_DIR = DATA / "conversion_profiles"
 CATEGORIES_FILE = DATA / "categories.json" if (DATA / "categories.json").is_file() else RES / "config" / "categories.json"
 MAX_STITCH_FRAMES = 300
 # 桌面版用随机令牌保护本机端口，防止同机其他网页或程序访问；命令行直接启动时不设置，保持原行为
 TOKEN = os.environ.get("SENSORLENS_TOKEN") or None
 
-for d in (SESSIONS, TMP):
+for d in (SESSIONS, TMP, USER_ADAPTERS_DIR, CONVERSION_DIR):
     d.mkdir(parents=True, exist_ok=True)
 # 上传的大文件会先落到临时目录，这里固定到数据目录内，避免写到系统盘。
 tempfile.tempdir = str(TMP)
 
-app = FastAPI(title="SensorLens", version="0.9.0")
+app = FastAPI(title="SensorLens", version="0.10.0")
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -114,6 +121,78 @@ def _adapters() -> dict:
     if USER_ADAPTERS_DIR.is_dir():
         out.update(load_adapters(USER_ADAPTERS_DIR))
     return out
+
+
+def _profile_file(name: str) -> Path:
+    """转换配置只接受安全文件名，不能借名称穿越数据目录。"""
+    if not re.fullmatch(r"[\w.-]{1,120}", name, re.UNICODE) or name in (".", ".."):
+        raise ValueError("转换配置名称只能包含文字、数字、下划线、点或连字符（最长 120）")
+    return CONVERSION_DIR / f"{name}.json"
+
+
+@app.get("/api/conversion/profiles")
+def conversion_profiles():
+    out = []
+    from .conversion import validate_profile
+    for p in sorted(CONVERSION_DIR.glob("*.json")):
+        try:
+            profile = validate_profile(json.loads(p.read_text(encoding="utf-8")))
+            out.append({"name": profile["name"], "description": profile["description"],
+                        "file": p.name, "profile": profile})
+        except (OSError, ValueError):
+            continue
+    return {"profiles": out, "directory": str(CONVERSION_DIR)}
+
+
+@app.post("/api/conversion/profiles")
+async def save_conversion_profile(request: Request):
+    """保存可复用的字段映射与约定；只写配置，不执行代码，也不修改源数据。"""
+    from .conversion import validate_profile
+    _require_json(request)
+    body = await request.json()
+    try:
+        profile = validate_profile(body)
+        path = _profile_file(profile["name"])
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="\n", delete=False,
+                dir=CONVERSION_DIR, prefix=path.name + ".", suffix=".tmp",
+            ) as stream:
+                tmp = Path(stream.name)
+                json.dump(profile, stream, ensure_ascii=False, indent=1, allow_nan=False)
+            tmp.replace(path)
+            tmp = None
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+    except (OSError, TypeError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
+    return {"saved": True, "name": profile["name"], "file": path.name}
+
+
+@app.get("/api/conversion/profiles/{name}/script")
+def conversion_profile_script(name: str):
+    from .conversion import generate_script
+    p = _profile_file(name)
+    if not p.is_file():
+        raise FileNotFoundError("转换配置不存在")
+    try:
+        profile = json.loads(p.read_text(encoding="utf-8"))
+        script = generate_script(profile)
+    except (OSError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
+    return Response(script, media_type="text/x-python; charset=utf-8",
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name + '_convert.py')}"})
+
+
+@app.delete("/api/conversion/profiles/{name}")
+def delete_conversion_profile(name: str):
+    p = _profile_file(name)
+    if not p.is_file():
+        raise FileNotFoundError("转换配置不存在")
+    p.unlink()
+    return {"deleted": name}
 
 
 def _cats():
@@ -347,11 +426,20 @@ def _open_local(p: Path, adapter: str) -> dict:
     return _summary(sid, ds)
 
 
+def _release_dataset(ds) -> None:
+    """关闭数据集并立即释放投影缓存，避免删除/重建会话后继续占用内存。"""
+    cache = getattr(ds, "_projection_cache", None)
+    if cache is not None:
+        cache.clear()
+    if hasattr(ds.store, "close"):
+        ds.store.close()
+
+
 def _drop(sid: str) -> None:
     with _lock:
         ds = _sessions.pop(sid, None)
-    if ds is not None and hasattr(ds.store, "close"):
-        ds.store.close()
+    if ds is not None:
+        _release_dataset(ds)
 
 
 @app.post("/api/sessions/{sid}/files")
@@ -431,8 +519,8 @@ def delete_session(sid: str):
         _build_locks.pop(sid, None)
     if ds is None and not sdir.exists():
         raise HTTPException(404, "会话不存在")
-    if ds is not None and hasattr(ds.store, "close"):
-        ds.store.close()
+    if ds is not None:
+        _release_dataset(ds)
     # 先改名再删：即使部分文件被占用删不掉，会话也不会处于“meta 没了、文件还在”的半删除状态
     trash = sdir.with_name(sdir.name + ".deleting")
     try:
@@ -551,9 +639,13 @@ async def calib_decide(sid: str, cam: str, request: Request):
     show_anyway（判断为不吻合时仍显示 3D）、clear（撤销）。confirm / keep_original 会进标定库，以后同一套标定自动沿用。"""
     _require_json(request)
     body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("标定决定必须是对象")
     action = str(body.get("action") or "")
     seq = str(body.get("sequence") or "")
-    sync = bool(body.get("sync", True))
+    sync = body.get("sync", True)
+    if not isinstance(sync, bool):
+        raise ValueError("sync 必须是布尔值")
     ds = _session(sid)
     ac = for_dataset(ds)
     if cam not in ac._cams(seq):
@@ -565,10 +657,135 @@ async def calib_decide(sid: str, cam: str, request: Request):
         ds.decisions.clear(fp)
     elif action in DECISION_ACTIONS:
         fix = ac.get(seq, cam, sync).get("fix") if action == "confirm" else None
-        ds.decisions.set(fp, cam, action, fix)
+        if action == "confirm":
+            # 同序列的外参相同，但帧对象不同；用该序列的一帧计算确认后的等价变换。
+            confirm_frame = next((ds.get_frame(i) for i, ref in enumerate(ds.frames)
+                                  if ref.sequence == seq and cam in ref.cameras), None)
+            if confirm_frame is None:
+                raise HTTPException(404, f"序列 {seq!r} 没有可确认的帧")
+            target = camera_matrix_json(body.get("camera_matrix"))
+            if target is not None:
+                if manual_delta_json(body.get("manual_delta")) is not None:
+                    raise ValueError("camera_matrix 与 manual_delta 不能同时确认")
+                fix = confirmed_matrix(confirm_frame, cam, fix, target)
+            else:
+                fix = confirmed_fix(confirm_frame, cam, fix, manual_delta_json(body.get("manual_delta")))
+        ds.decisions.set(fp, cam, action, fix, note=str(body.get("note") or "")[:1000])
     else:
         raise HTTPException(400, f"未知操作 {action!r}")
     return _calib_row(ac, seq, cam, sync)
+
+
+@app.get("/api/sessions/{sid}/frames/{idx}/diagnosis/{cam}")
+def frame_diagnosis(sid: str, idx: int, cam: str, sync: bool = True, manual_delta: str | None = None,
+                    camera_matrix: str | None = None):
+    from .diagnosis import diagnose
+    ds = _session(sid)
+    projection = projection_snapshot(ds, idx, cam, sync)
+    delta = manual_delta_json(manual_delta)
+    matrix = camera_matrix_json(camera_matrix)
+    if delta is not None and matrix is not None:
+        raise ValueError("manual_delta 与 camera_matrix 预览不能同时提供")
+    return diagnose(ds, idx, cam, sync, manual_delta=delta, camera_matrix=matrix,
+                    fix_override=projection.get("fix") if delta is not None or matrix is not None else None,
+                    calibration_status=projection.get("status"))
+
+
+@app.get("/api/sessions/{sid}/frames/{idx}/correction/pick/{cam}")
+def correction_pick(sid: str, idx: int, cam: str, lidar: str, pixel: str, radius_px: float = 8.0,
+                    sync: bool = True, manual_delta: str | None = None, camera_matrix: str | None = None):
+    from .correction import pick_3d
+    ds = _session(sid)
+    if manual_delta_json(manual_delta) is not None or camera_matrix_json(camera_matrix) is not None:
+        raise ValueError("PnP 选点只接受基准/已确认投影；请先恢复显示再选点")
+    try:
+        uv = [float(x) for x in pixel.split(",")]
+    except ValueError as e:
+        raise ValueError("pixel 需要 u,v 两个数字") from e
+    projection = projection_snapshot(ds, idx, cam, sync)
+    return pick_3d(ds, idx, cam, lidar, uv, radius_px, sync=sync, projection=projection)
+
+
+@app.post("/api/sessions/{sid}/frames/{idx}/correction/pnp")
+async def correction_pnp(sid: str, idx: int, request: Request):
+    _require_json(request)
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("PnP 请求必须是对象")
+
+    def solve():
+        from .correction import matrix_to_delta, overrides_for
+        from .pnp import estimate_pnp
+        from .render import image_size
+        ds = _session(sid)
+        frame = ds.get_frame(idx)
+        cam = str(body.get("camera") or "")
+        rows = body.get("correspondences")
+        if cam not in frame.cameras or frame.cameras[cam].camera is None:
+            raise ValueError("相机不存在或缺少内参")
+        if not isinstance(rows, list) or len(rows) < 6 or len(rows) > 100 or any(not isinstance(r, dict) for r in rows):
+            raise ValueError("PnP 需要 6~100 组对应点对象")
+        parent = frame.cameras[cam].parent
+        if any(r.get("parent") != parent for r in rows):
+            raise ValueError(f"所有对应点必须来自相机父坐标系 {parent!r}")
+        try:
+            raw_P = np.asarray([r["point_parent"] for r in rows])
+            raw_q = np.asarray([r["pixel"] for r in rows])
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("对应点缺少 point_parent 或 pixel") from e
+        if raw_P.dtype.kind not in "iuf" or raw_q.dtype.kind not in "iuf":
+            raise ValueError("point_parent 和 pixel 必须是数值数组，不能是字符串或布尔值")
+        P = raw_P.astype(np.float64)
+        q = raw_q.astype(np.float64)
+        if P.shape != (len(rows), 3) or q.shape != (len(rows), 2) or not np.isfinite(P).all() or not np.isfinite(q).all():
+            raise ValueError("point_parent 必须为有限 [x,y,z]，pixel 必须为有限 [u,v]")
+        if any(isinstance(v, (bool, np.bool_)) for row in rows for key in ("point_parent", "pixel") for v in row[key]):
+            raise ValueError("point_parent 和 pixel 必须是数值数组，不能是字符串或布尔值")
+        sync = body.get("sync", True)
+        if not isinstance(sync, bool):
+            raise ValueError("sync 必须是布尔值")
+        projection = projection_snapshot(ds, idx, cam, sync)
+        if manual_delta_json(body.get("manual_delta")) is not None or camera_matrix_json(body.get("camera_matrix")) is not None:
+            raise ValueError("PnP 求解只接受未保存修正的基准投影对应点；请先恢复显示再选点")
+        base = overrides_for(frame, cam, projection.get("fix"))
+        if not base or cam not in base:
+            # 已确认的“原始外参”没有 fix，但它仍是有效的 PnP 基准。
+            original = frame.cameras[cam].T_parent_sensor
+            base = {cam: original} if original is not None else None
+        if not base or cam not in base:
+            raise ValueError("当前相机没有可用于 PnP 的基准外参")
+        camera = frame.cameras[cam].camera
+        if camera.width is None or camera.height is None:
+            camera = camera.at_size(*image_size(ds, frame, cam))
+        result = estimate_pnp(P, q, camera)
+        result["parent"] = parent
+        result["total"] = len(rows)
+        result["sync"] = sync
+        result["delta"] = None
+        result["preview_type"] = None
+        if result["converged"] and result["inlier_count"] >= 6:
+            if np.allclose(result["T_parent_camera"], base[cam], atol=2e-6, rtol=0):
+                result["preview_type"] = "none"
+                result["message"] += "；PnP 结果与当前外参相同，没有需要应用的修正"
+            else:
+                try:
+                    # 对应点来自当前生效投影；delta 也相对该基准。确认时会保留这次预览的等价目标。
+                    result["delta"] = matrix_to_delta(base[cam], result["T_parent_camera"])
+                    result["preview_type"] = "delta"
+                except ValueError as e:
+                    result["preview_type"] = "matrix"
+                    result["message"] += f"；{e}"
+        if sync:
+            result["message"] += "；这是静态外参拟合，同步/去畸变点仅用于选点，确认后请用多帧验证"
+        result["T_parent_camera"] = np.round(result["T_parent_camera"], 8).tolist()
+        result["inliers"] = result["inliers"].astype(bool).tolist()
+        result["residuals_px"] = [float(x) if np.isfinite(x) else None for x in result["residuals_px"]]
+        result["rms_px"] = float(result["rms_px"]) if np.isfinite(result["rms_px"]) else None
+        result["inlier_count"] = int(result["inlier_count"])
+        return result
+
+    # 自动标定快照和 PnP 都可能耗时；整个同步求解过程都放到线程池，避免阻塞其他 HTTP 请求。
+    return await run_in_threadpool(solve)
 
 
 @app.get("/api/sessions/{sid}/frames/{idx}/image/{cam}")
@@ -583,30 +800,138 @@ def frame_image(sid: str, idx: int, cam: str):
     return Response(ds.read_image(f, cam), media_type=media, headers={"Cache-Control": "max-age=3600"})
 
 
+def _point_style(point_size: int | None = None, alpha: float | None = None, density: float | None = None,
+                 tone: str | None = None, cmap: str | None = None, depth_scale: str | None = None,
+                 near: float | None = None, max_depth: float | None = None, ego_filter: bool | None = None,
+                 zbuffer: bool | None = None) -> PointStyle:
+    """HTTP 参数到 PointStyle；None 表示使用统一默认值，避免各入口各说一套。"""
+    kw = {k: v for k, v in dict(point_size=point_size, alpha=alpha, density=density, tone=tone, cmap=cmap,
+                                depth_scale=depth_scale, near=near, max_depth=max_depth,
+                                ego_filter=ego_filter, zbuffer=zbuffer).items() if v is not None}
+    if "point_size" in kw:
+        kw["size"] = kw.pop("point_size")
+    return PointStyle(**kw).validate()
+
+
+def _point_style_query(point_size: int | None = Query(None, ge=0, le=8),
+                       alpha: float | None = Query(None, ge=0.0, le=1.0),
+                       density: float | None = Query(None, ge=0.0, le=1.0),
+                       tone: str | None = Query(None, pattern="^(soft|vivid|mono)$"),
+                       cmap: str | None = Query(None, pattern="^(turbo|viridis|gray)$"),
+                       depth_scale: str | None = Query(None, pattern="^(linear|sqrt|log)$"),
+                       near: float | None = Query(None, ge=0.0, le=100.0),
+                       max_depth: float | None = Query(None, le=2000.0),
+                       ego_filter: bool | None = Query(None), zbuffer: bool | None = Query(None)) -> PointStyle:
+    return _point_style(point_size, alpha, density, tone, cmap, depth_scale, near, max_depth, ego_filter, zbuffer)
+
+
+def _point_layer_size(width: int, height: int, requested: int = 0) -> tuple[int, int]:
+    """限制透明图层尺寸与总像素，避免极端长宽比或损坏元数据触发超大分配。"""
+    max_pixels = 16 * 1024 * 1024
+    scale = min(1.0, (requested or width) / width, 8192 / width, 8192 / height,
+                (max_pixels / (width * height)) ** 0.5)
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _projection_key(ds, idx: int, cam: str, style: PointStyle, *, camera_matrix=None, **kwargs) -> tuple:
+    """委托数据集统一生成几何投影缓存键。"""
+    return ds.projection_key(idx, cam, style, camera_matrix=camera_matrix, **kwargs)
+
+
+def _point_projection(ds, idx: int, frame, cam: str, style: PointStyle, *, color_by: str,
+                      max_points: int, sync: bool, manual_delta: dict | None = None, camera_matrix=None):
+    """屏幕图层复用同一份几何投影；只缓存点与尺寸，不缓存标注或图片。"""
+    style.validate()
+    projection = projection_snapshot(ds, idx, cam, sync)
+    decision = projection.get("decision")
+    key = _projection_key(ds, idx, cam, style, color_by=color_by, max_points=max_points, sync=sync,
+                          manual_delta=manual_delta, camera_matrix=camera_matrix,
+                          decision_snapshot=decision, projection=projection)
+    cached = ds.projection_get(key)
+    if cached is not None:
+        return cached
+    ov = overlay(ds, frame, cam, lidars=True, annotations=False, color_by=color_by, max_points=max_points,
+                 sync=sync, categories=_cats(), style=style, manual_delta=manual_delta,
+                 camera_matrix=camera_matrix, projection=projection)
+    entry = {"points": ov["points"], "width": ov["width"], "height": ov["height"]}
+    ds.projection_put(key, entry)
+    return entry
+
+
 @app.get("/api/sessions/{sid}/frames/{idx}/overlay/{cam}")
 def frame_overlay(sid: str, idx: int, cam: str, lidar: bool = True, ann: bool = True, sync: bool = True,
-                  color_by: str = "depth", max_points: int = Query(150_000, ge=1000, le=1_000_000)):
+                  color_by: str = "depth", max_points: int = Query(150_000, ge=1000, le=1_000_000),
+                  include_points: bool = True, manual_delta: str | None = None, camera_matrix: str | None = None,
+                  point_style: PointStyle = Depends(_point_style_query)):
     ds = _session(sid)
     f = ds.get_frame(idx)
+    delta = manual_delta_json(manual_delta)
+    matrix = camera_matrix_json(camera_matrix)
+    if delta is not None and matrix is not None:
+        raise ValueError("manual_delta 与 camera_matrix 预览不能同时提供")
+    projection = projection_snapshot(ds, idx, cam, sync)
+    decision = projection.get("decision")
     ov = overlay(ds, f, cam, lidars=lidar, annotations=ann, color_by=color_by, max_points=max_points, sync=sync,
-                 categories=_cats())
-    return overlay_to_json(ov)
+                 categories=_cats(), style=point_style, manual_delta=delta, camera_matrix=matrix, projection=projection)
+    if lidar:
+        key = _projection_key(ds, idx, cam, point_style, color_by=color_by, max_points=max_points, sync=sync,
+                              manual_delta=delta, camera_matrix=matrix, decision_snapshot=decision, projection=projection)
+        ds.projection_put(key, {"points": ov["points"], "width": ov["width"], "height": ov["height"]})
+    return overlay_to_json(ov, include_points=include_points)
 
 
 @app.get("/api/sessions/{sid}/frames/{idx}/render/{cam}")
 def frame_render(sid: str, idx: int, cam: str, lidar: bool = True, ann: bool = True, sync: bool = True,
-                 color_by: str = "depth", groups: str | None = None, point_size: int = Query(2, ge=1, le=8),
-                 alpha: float = Query(0.45, ge=0.0, le=1.0), density: float = Query(0.5, ge=0.0, le=1.0),
-                 tone: str = Query("soft", pattern="^(soft|vivid|mono)$"),
+                 color_by: str = "depth", groups: str | None = None,
+                 manual_delta: str | None = None, camera_matrix: str | None = None,
+                 point_style: PointStyle = Depends(_point_style_query),
                  max_w: int | None = Query(None, ge=64, le=8192)):
     ds = _session(sid)
     f = ds.get_frame(idx)
-    data = render_png(ds, f, cam, point_size=point_size, lidars=lidar, annotations=ann, color_by=color_by,
-                      sync=sync, categories=_cats(), groups=_groups(groups), alpha=alpha, density=density, tone=tone,
-                      max_w=max_w)
+    delta = manual_delta_json(manual_delta)
+    matrix = camera_matrix_json(camera_matrix)
+    if delta is not None and matrix is not None:
+        raise ValueError("manual_delta 与 camera_matrix 预览不能同时提供")
+    projection = projection_snapshot(ds, idx, cam, sync)
+    data = render_png(ds, f, cam, lidars=lidar, annotations=ann, color_by=color_by,
+                      sync=sync, categories=_cats(), groups=_groups(groups), style=point_style, max_w=max_w,
+                      manual_delta=delta, camera_matrix=matrix, projection=projection)
     fname = f"{f.frame_id or idx}_{cam}.jpg"
     return Response(data, media_type="image/jpeg",
                     headers={"Content-Disposition": f"inline; filename*=UTF-8''{quote(fname)}"})
+
+
+@app.get("/api/sessions/{sid}/frames/{idx}/point_layer/{cam}")
+def get_point_layer(sid: str, idx: int, cam: str, lidar: bool = True, sync: bool = True,
+                    color_by: str = "depth", width: int = Query(0, ge=0, le=8192),
+                    max_points: int = Query(150_000, ge=1000, le=1_000_000),
+                    manual_delta: str | None = None, camera_matrix: str | None = None,
+                    point_style: PointStyle = Depends(_point_style_query)):
+    """只返回当前分辨率下的透明点云 PNG；不传大数组，不在服务端保存快照。"""
+    ds = _session(sid)
+    f = ds.get_frame(idx)
+    delta = manual_delta_json(manual_delta)
+    matrix = camera_matrix_json(camera_matrix)
+    if delta is not None and matrix is not None:
+        raise ValueError("manual_delta 与 camera_matrix 预览不能同时提供")
+    if not lidar:
+        return Response(status_code=204)
+    p = _point_projection(ds, idx, f, cam, point_style, color_by=color_by, max_points=max_points, sync=sync,
+                          manual_delta=delta, camera_matrix=matrix)
+    style_header = {"X-Point-Style": quote(json.dumps(point_style.public(), ensure_ascii=False))}
+    if p["points"] is None or not len(p["points"]["u"]) or point_style.alpha <= 0:
+        return Response(status_code=204, headers=style_header)
+    ow, oh = _point_layer_size(p["width"], p["height"], width)
+    points = p["points"]
+    layer = pixel_layer(points["u"], points["v"], points["depth"], points["value"], p["width"], p["height"],
+                        vmin=points["vmin"], vmax=points["vmax"], color_by=color_by, output_size=(ow, oh),
+                        origin_scale=(ow / p["width"], oh / p["height"]), **point_style.render_kwargs())
+    if layer is None:
+        return Response(status_code=204, headers=style_header)
+    buf = io.BytesIO()
+    layer.save(buf, "PNG", optimize=False, compress_level=3)
+    return Response(buf.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "no-store", **style_header})
 
 
 @app.get("/api/sessions/{sid}/frames/{idx}/calibcheck/{cam}")
@@ -713,6 +1038,13 @@ async def start_export(sid: str, request: Request):
     if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
         raise HTTPException(415, "需要 application/json")
     body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("导出请求必须是对象")
+    if manual_delta_json(body.get("manual_delta")) is not None or camera_matrix_json(body.get("camera_matrix")) is not None:
+        raise ValueError("批量导出不支持未保存的手动预览；请先确认修正或恢复显示后再导出")
+    sync = body.get("sync", True)
+    if not isinstance(sync, bool):
+        raise ValueError("sync 必须是布尔值")
     ds = _session(sid)
     out = str(body.get("out_dir") or "").strip().strip('"')
     if not out:
@@ -727,18 +1059,29 @@ async def start_export(sid: str, request: Request):
     if not kinds:
         raise HTTPException(400, "至少选择一种导出内容")
     cams = [str(c) for c in body.get("cameras") or []] or None
-    st = body.get("style") or {}
-    style = {"point_size": int(np.clip(int(st.get("point_size", 2)), 1, 8)),
-             "alpha": float(np.clip(float(st.get("alpha", 0.45)), 0, 1)),
-             "density": float(np.clip(float(st.get("density", 0.5)), 0, 1)),
-             "tone": st.get("tone") if st.get("tone") in ("soft", "vivid", "mono") else "soft",
-             "color_by": st.get("color_by") if st.get("color_by") in ("depth", "intensity", "height") else "depth",
-             "lidars": bool(st.get("lidar", True)), "annotations": bool(st.get("ann", True))}
+    raw_style = body.get("style")
+    st = {} if raw_style is None else raw_style
+    if not isinstance(st, dict):
+        raise HTTPException(400, "style 必须是对象")
+    try:
+        style = asdict(_point_style(st.get("point_size", 0), st.get("alpha", PointStyle.alpha),
+                                    st.get("density", PointStyle.density), st.get("tone"), st.get("cmap"),
+                                    st.get("depth_scale"), st.get("near"), st.get("max_depth"), st.get("ego_filter"),
+                                    st.get("zbuffer")))
+    except (TypeError, ValueError) as e:
+        raise HTTPException(400, f"点云样式无效: {e}") from e
+    style["lidars"] = st.get("lidar", True)
+    style["annotations"] = st.get("ann", True)
+    style["color_by"] = st.get("color_by") if st.get("color_by") in ("depth", "intensity", "height") else "depth"
+    if "lidar" in st and not isinstance(st["lidar"], bool):
+        raise ValueError("style.lidar 必须是布尔值")
+    if "ann" in st and not isinstance(st["ann"], bool):
+        raise ValueError("style.ann 必须是布尔值")
     try:
         p.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         raise HTTPException(400, f"无法创建文件夹 {p}：{e}") from e
-    job = ExportJob(ds, p.resolve(), frames, cams, kinds, style, bool(body.get("sync", True)), _cats(),
+    job = ExportJob(ds, p.resolve(), frames, cams, kinds, style, sync, _cats(),
                     _groups(body.get("groups")))
     with _lock:
         _jobs[job.id] = job
