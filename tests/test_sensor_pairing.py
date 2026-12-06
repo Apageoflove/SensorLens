@@ -325,6 +325,41 @@ def test_same_timestamp_calibration_does_not_cross_clips(tmp_path):
     assert by_seq["clipB"].cameras["front"].camera.K[0, 0] == pytest.approx(900)
 
 
+def test_ambiguous_untimed_shared_calibration_skips_annotation_only_frame(tmp_path):
+    for suffix, fx in (("a", 700.0), ("b", 900.0)):
+        _write_json(tmp_path, f"clip/calib/{suffix}.json", _calib_list(fx))
+    for i in range(2):
+        _write_image(tmp_path, f"clip/image{i}/1740691505000000000.jpg")
+    name = _write_json(tmp_path, "clip/annotations/frame.json", {
+        "objects": [{"class": "car", "center": [10, 0, 1], "size": [4, 2, 1.5], "yaw": 0}]})
+    ds = open_dataset(tmp_path, workers=1)
+    assert len(ds.calib_files()) == 2
+    assert ds.rigs()[0].cameras_at(None) == []
+    assert ds._calib_entry(name) is None
+    assert not any(r.json_name == name for r in ds.frames)
+    assert all(r.json_name.startswith("@") and r.cameras == ["image0", "image1"] for r in ds.frames)
+    assert (name, "没有相机或雷达") in ds.skipped
+    for frame in (ds.get_frame(i) for i in range(len(ds.frames))):
+        assert all(sensor.camera is None for sensor in frame.cameras.values())
+
+
+def test_annotation_only_frame_selects_exact_timestamp_shared_calibration(tmp_path):
+    expected = {}
+    for stamp, fx in ((1740691505000000000, 700.0), (1740691506000000000, 900.0)):
+        name = _write_json(tmp_path, f"clip/calib/{stamp}.json", _calib_list(fx))
+        expected[stamp / 1e9] = (name, fx)
+        for i in range(2):
+            _write_image(tmp_path, f"clip/image{i}/{stamp}.jpg")
+        _write_json(tmp_path, f"clip/annotations/{stamp}.json", {
+            "objects": [{"class": "car", "center": [10, 0, 1], "size": [4, 2, 1.5], "yaw": 0}]})
+    ds = open_dataset(tmp_path, workers=1)
+    assert len(ds.frames) == 2, ds.skipped
+    for i, ref in enumerate(ds.frames):
+        name, fx = expected[ref.timestamp]
+        assert ds._calib_entry(ref.json_name)[0] == name
+        assert ds.get_frame(i).cameras["image0"].camera.K[0, 0] == pytest.approx(fx)
+
+
 def test_ambiguous_shared_calibration_does_not_suppress_single_camera_calibration(tmp_path):
     for suffix in ("a", "b"):
         _write_json(tmp_path, f"clip/shared/{suffix}_1740691505000000000.json", _calib_list())
@@ -335,6 +370,20 @@ def test_ambiguous_shared_calibration_does_not_suppress_single_camera_calibratio
     assert len(ds.frames) == 1, ds.skipped
     assert ds.get_frame(0).cameras["front"].camera.K[0, 0] == pytest.approx(700)
     assert ds.rigs()[0].cameras_at(1740691505.0)[0]["name"] == "front"
+
+
+def test_ambiguous_shared_calibration_keeps_annotation_single_camera_fallback(tmp_path):
+    for suffix in ("a", "b"):
+        _write_json(tmp_path, f"clip/shared/{suffix}_1740691505000000000.json", _calib_list())
+    _write_json(tmp_path, "clip/calib/front.json", {
+        "intrinsic": _calib_list(fx=700.0, n=1)[0]["camera_internal"], "rowMajor": False})
+    _write_image(tmp_path, "clip/front/1740691505000000000.jpg")
+    name = _write_json(tmp_path, "clip/annotations/1740691505000000000.json", {
+        "objects": [{"class": "car", "center": [10, 0, 1], "size": [4, 2, 1.5], "yaw": 0}]})
+    ds = open_dataset(tmp_path, workers=1)
+    assert ds._calib_entry(name)[0] == "clip/calib/front.json"
+    ref = next(r for r in ds.frames if r.json_name == name)
+    assert ds.get_frame(ds.frames.index(ref)).cameras["front"].camera.K[0, 0] == pytest.approx(700)
 
 
 def test_scoped_calibration_without_timestamp_match_does_not_borrow_from_another_clip(tmp_path):

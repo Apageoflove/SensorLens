@@ -35,7 +35,7 @@ from .decisions import ACTIONS as DECISION_ACTIONS, Decisions
 from .export import KINDS as EXPORT_KINDS, ExportJob
 from .integrity import ImageCorrupt
 from .plan import viz_plan
-from .pointstyle import PointStyle
+from .pointstyle import PointStyle, auto_point_size
 from .pointcloud import write_ply
 from .screen import pixel_layer
 from .render import (annotations_in, bev_png, filter_groups, overlay, overlay_to_json, render_png, scene_frames,
@@ -64,7 +64,7 @@ for d in (SESSIONS, TMP, USER_ADAPTERS_DIR, CONVERSION_DIR):
 # 上传的大文件会先落到临时目录，这里固定到数据目录内，避免写到系统盘。
 tempfile.tempdir = str(TMP)
 
-app = FastAPI(title="SensorLens", version="0.10.1")
+app = FastAPI(title="SensorLens", version="0.10.2")
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 
@@ -153,6 +153,7 @@ async def save_conversion_profile(request: Request):
     try:
         profile = validate_profile(body)
         path = _profile_file(profile["name"])
+        create_only = body.get("create_if_missing") is True
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -161,8 +162,14 @@ async def save_conversion_profile(request: Request):
             ) as stream:
                 tmp = Path(stream.name)
                 json.dump(profile, stream, ensure_ascii=False, indent=1, allow_nan=False)
-            tmp.replace(path)
-            tmp = None
+            if create_only:
+                try:
+                    os.link(tmp, path)
+                except FileExistsError as e:
+                    raise HTTPException(409, "同名转换配置已存在；请重新读取名称并更换名称后重试") from e
+            else:
+                tmp.replace(path)
+                tmp = None
         finally:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
@@ -825,12 +832,53 @@ def _point_style_query(point_size: int | None = Query(None, ge=0, le=8),
     return _point_style(point_size, alpha, density, tone, cmap, depth_scale, near, max_depth, ego_filter, zbuffer)
 
 
-def _point_layer_size(width: int, height: int, requested: int = 0) -> tuple[int, int]:
-    """限制透明图层尺寸与总像素，避免极端长宽比或损坏元数据触发超大分配。"""
+def _point_layer_size(width: int, height: int, requested: int = 0, requested_height: int = 0) -> tuple[int, int]:
+    """限制透明图层尺寸与总像素，避免极端长宽比或损坏元数据触发超大分配。
+
+    前端同时提供实际图像宽高时按两轴独立缩放，保证与导出/标注的像素中心变换一致；
+    只提供一个维度时保持投影宽高比。所有结果仍受 8192 单边和 16 Mi 总像素限制。
+    """
     max_pixels = 16 * 1024 * 1024
-    scale = min(1.0, (requested or width) / width, 8192 / width, 8192 / height,
-                (max_pixels / (width * height)) ** 0.5)
-    return max(1, round(width * scale)), max(1, round(height * scale))
+
+    def fit(tw: float, th: float) -> tuple[int, int]:
+        scale = min(1.0, 8192 / tw, 8192 / th, (max_pixels / (tw * th)) ** 0.5)
+        ow, oh = max(1, round(tw * scale)), max(1, round(th * scale))
+        # 取整可能让总像素多出几十个，按比例退回一侧，确保硬预算始终成立。
+        while ow * oh > max_pixels:
+            if ow / oh > tw / th:
+                ow -= 1
+            else:
+                oh -= 1
+        return ow, oh
+
+    if requested and requested_height:
+        return fit(requested, requested_height)
+    if requested:
+        return fit(requested, height * requested / width)
+    if requested_height:
+        return fit(width * requested_height / height, requested_height)
+    return fit(width, height)
+
+
+def _point_layer_point_size(style: PointStyle, source: tuple[int, int], requested: int,
+                            requested_height: int, output: tuple[int, int]) -> int:
+    """把实际图像上的点径换算到预算裁剪后的图层像素。
+
+    自动点径按实际图像分辨率选择；显式点径也按实际图像像素解释。图层因预算缩小时，
+    两者都乘同一缩小比例，浏览器把图层映射回原图后才不会把点意外放大。
+    """
+    sw, sh = source
+    if requested and requested_height:
+        tw, th = requested, requested_height
+    elif requested:
+        tw, th = requested, max(1, round(sh * requested / sw))
+    elif requested_height:
+        tw, th = max(1, round(sw * requested_height / sh)), requested_height
+    else:
+        tw, th = source
+    scale = min(output[0] / tw, output[1] / th)
+    size = style.size or auto_point_size(tw, th)
+    return max(1, round(size * scale))
 
 
 def _projection_key(ds, idx: int, cam: str, style: PointStyle, *, camera_matrix=None, **kwargs) -> tuple:
@@ -903,7 +951,8 @@ def frame_render(sid: str, idx: int, cam: str, lidar: bool = True, ann: bool = T
 
 @app.get("/api/sessions/{sid}/frames/{idx}/point_layer/{cam}")
 def get_point_layer(sid: str, idx: int, cam: str, lidar: bool = True, sync: bool = True,
-                    color_by: str = "depth", width: int = Query(0, ge=0, le=8192),
+                    color_by: str = "depth", width: int = Query(0, ge=0, le=1_000_000),
+                    height: int = Query(0, ge=0, le=1_000_000),
                     max_points: int = Query(150_000, ge=1000, le=1_000_000),
                     manual_delta: str | None = None, camera_matrix: str | None = None,
                     point_style: PointStyle = Depends(_point_style_query)):
@@ -921,11 +970,13 @@ def get_point_layer(sid: str, idx: int, cam: str, lidar: bool = True, sync: bool
     style_header = {"X-Point-Style": quote(json.dumps(point_style.public(), ensure_ascii=False))}
     if p["points"] is None or not len(p["points"]["u"]) or point_style.alpha <= 0:
         return Response(status_code=204, headers=style_header)
-    ow, oh = _point_layer_size(p["width"], p["height"], width)
+    ow, oh = _point_layer_size(p["width"], p["height"], width, height)
     points = p["points"]
+    render_style = point_style.render_kwargs()
+    render_style["point_size"] = _point_layer_point_size(point_style, (p["width"], p["height"]), width, height, (ow, oh))
     layer = pixel_layer(points["u"], points["v"], points["depth"], points["value"], p["width"], p["height"],
                         vmin=points["vmin"], vmax=points["vmax"], color_by=color_by, output_size=(ow, oh),
-                        origin_scale=(ow / p["width"], oh / p["height"]), **point_style.render_kwargs())
+                        origin_scale=(ow / p["width"], oh / p["height"]), **render_style)
     if layer is None:
         return Response(status_code=204, headers=style_header)
     buf = io.BytesIO()

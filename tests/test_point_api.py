@@ -128,6 +128,69 @@ def test_point_layer_size_is_bounded_on_both_axes():
     # 两边都在上限内，但仍超过总像素预算时继续等比缩小。
     assert _point_layer_size(20000, 10000) == (5793, 2896)
     assert _point_layer_size(8000, 8000) == (4096, 4096)
+    # 前端同时指定实际图像宽高时，图层按该尺寸重采样，不再限制为投影尺寸。
+    assert _point_layer_size(640, 360, 1280, 720) == (1280, 720)
+    assert _point_layer_size(640, 360, 1280, 1280) == (1280, 1280)
+    assert _point_layer_size(2000, 1000, 8192, 512) == (8192, 512)
+    assert _point_layer_size(640, 360, 20000, 10000) == (5793, 2896)
+    # 实际图像可以超过 8192，由服务端预算决定最终图层，而不是请求校验直接拒绝。
+    assert _point_layer_size(640, 360, 20000, 12000) == (5288, 3172)
+
+
+@pytest.mark.parametrize("size,expected", [(0, 1), (1, 1), (4, 1), (8, 2)])
+def test_point_layer_point_size_follows_budget_reduction(size, expected):
+    from sensorlens.server import _point_layer_point_size, _point_layer_size
+
+    # 20000x12000 原图自动点径为 2；16 Mi 预算等比缩小后应变为 1。
+    output = _point_layer_size(640, 360, 20000, 12000)
+    assert _point_layer_point_size(PointStyle(size=size), (640, 360), 20000, 12000, output) == expected
+    assert _point_layer_point_size(PointStyle(size=size), (640, 360), 1280, 720, (1280, 720)) == (size or 1)
+    # 未触发预算裁剪时，4K 实际图像的自动点径仍为 2，显式点径不变。
+    assert _point_layer_point_size(PointStyle(size=size), (640, 360), 3840, 2160, (3840, 2160)) == (size or 2)
+
+
+def test_point_layer_oversized_request_is_accepted_and_bounded(monkeypatch):
+    import io
+    from fastapi.testclient import TestClient
+    from PIL import Image
+    import sensorlens.server as server
+
+    points = {"u": np.array([320.0]), "v": np.array([180.0]), "depth": np.array([10.0]),
+              "value": np.array([10.0]), "vmin": 0.0, "vmax": 20.0}
+    fake_ds = type("DS", (), {"get_frame": lambda self, _idx: object()})()
+    monkeypatch.setattr(server, "_session", lambda _sid: fake_ds)
+    monkeypatch.setattr(server, "_point_projection", lambda *a, **kw: {
+        "points": points, "width": 20000, "height": 12000})
+    client = TestClient(server.app)
+    response = client.get("/api/sessions/s/frames/0/point_layer/C", params={
+        "width": 20000, "height": 12000, "point_size": 0, "alpha": 1, "density": 1})
+    assert response.status_code == 200, response.text
+    layer = np.asarray(Image.open(io.BytesIO(response.content)))
+    assert layer.shape == (3172, 5288, 4)
+    yy, xx = np.nonzero(layer[:, :, 3])
+    assert len(xx) == 1 and (xx[0], yy[0]) == (84, 47)
+
+
+def test_point_layer_resamples_projection_to_requested_image_size(monkeypatch):
+    import io
+    from fastapi.testclient import TestClient
+    from PIL import Image
+    import sensorlens.server as server
+
+    points = {"u": np.array([320.0]), "v": np.array([180.0]), "depth": np.array([10.0]),
+              "value": np.array([10.0]), "vmin": 0.0, "vmax": 20.0}
+    fake_ds = type("DS", (), {"get_frame": lambda self, _idx: object()})()
+    monkeypatch.setattr(server, "_session", lambda _sid: fake_ds)
+    monkeypatch.setattr(server, "_point_projection", lambda *a, **kw: {
+        "points": points, "width": 640, "height": 360})
+    client = TestClient(server.app)
+    response = client.get("/api/sessions/s/frames/0/point_layer/C", params={
+        "width": 1280, "height": 720, "point_size": 1, "alpha": 1, "density": 1})
+    assert response.status_code == 200, response.text
+    layer = np.asarray(Image.open(io.BytesIO(response.content)))
+    assert layer.shape == (720, 1280, 4)
+    yy, xx = np.nonzero(layer[:, :, 3])
+    assert len(xx) == 1 and (xx[0], yy[0]) == (640, 360)
 
 
 def test_render_style_overrides_and_legacy_near(demo_ds):

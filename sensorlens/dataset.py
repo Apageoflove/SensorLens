@@ -651,6 +651,15 @@ class Dataset:
                 scoped = roots
             elif len(cm) != 1:
                 return None  # 根目录帧不能任意借用某个子 clip 的标定
+        scoped_shared = [k for k in scoped if len(cm[k]) > 1]
+        if len(scoped_shared) > 1:
+            timed = [fname for fname in scoped_shared if (ft := rig.stamp_of(fname)) is not None and abs(ft - t) <= 1e-6] \
+                if t is not None else []
+            if len(timed) != 1:
+                # 多套共享标定无法唯一选择时只拒绝共享候选，独立单相机标定仍可继续匹配。
+                scoped = [k for k in scoped if len(cm[k]) == 1]
+                if not scoped:
+                    return None
         near = sorted(scoped, key=lambda k: (rig.stamp_of(k) is not None, k))[0]
         if t is not None:
             timed = [fname for fname in scoped if (ft := rig.stamp_of(fname)) is not None and abs(ft - t) <= 1e-6]

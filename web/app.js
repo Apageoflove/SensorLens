@@ -3,7 +3,11 @@ const $ = (s) => document.querySelector(s);
 const S = { sid: null, frames: [], idx: 0, cam: null, ov: null, img: null, pointLayer: null, pointKey: "", ptReqId: 0,
             ptTimer: 0, cats: [], hidden: new Set(), source: null, zoom: 1, panX: 0, panY: 0, reqId: 0, scene: null, v3d: null,
            manualDelta: null, manualMatrix: null, manualPreview: false, picking: false, correspondences: [], pnp: null,
-           inferredProfiles: [], selectedProfile: null, profileMode: "inferred" };
+           inferredProfiles: [], selectedProfile: null, profileMode: "inferred", profileNamesReady: false,
+           profileCandidateSeq: 0 };
+let profilesAvailable = false;
+let profileRequestId = 0;
+let profileLoadFailed = false;
 const canvas = $("#canvas");
 const ctx = canvas.getContext("2d");
 
@@ -56,10 +60,12 @@ function loadPointLayer() {
   }
   const style = pointSettings();
   const correction = [S.manualPreview && S.manualDelta, S.manualPreview && S.manualMatrix];
-  const key = JSON.stringify([S.sid, S.idx, S.cam, style, $("#colorBy").value, $("#sync").checked, correction]);
+  const key = JSON.stringify([S.sid, S.idx, S.cam, S.img.naturalWidth, S.img.naturalHeight,
+    S.ov.width, S.ov.height, style, $("#colorBy").value, $("#sync").checked, correction]);
   if (key === S.pointKey && S.pointLayer?.complete) return;
   const id = ++S.ptReqId;
-  const q = new URLSearchParams({ ...style, color_by: $("#colorBy").value, sync: $("#sync").checked });
+  const q = new URLSearchParams({ ...style, color_by: $("#colorBy").value, sync: $("#sync").checked,
+    width: S.img.naturalWidth, height: S.img.naturalHeight });
   applyPreview(q);
   api(`/api/sessions/${S.sid}/frames/${S.idx}/point_layer/${encodeURIComponent(S.cam)}?${q}`)
     .then(async (r) => {
@@ -682,8 +688,11 @@ function draw() {
   const sx = S.img.naturalWidth / S.ov.width, sy = S.img.naturalHeight / S.ov.height;
   const p = S.ov.points;
   if (p && $("#showPts").checked && S.pointLayer) {
-    // 只画服务端生成的一层 RGBA，不再逐点 fillRect / globalAlpha，重叠点不会糊成色块。
-    ctx.drawImage(S.pointLayer, 0, 0, S.ov.width, S.ov.height);
+    // 点云层与标注/拾取使用同一图像缩放；元数据分辨率不同于实际图片时也必须对齐。
+    // 服务端按 16 Mi 像素/8192 边长预算返回等比缩小的图层，drawImage 会映射回实际图像范围。
+    const layerWidth = S.pointLayer.naturalWidth || S.pointLayer.width;
+    const layerHeight = S.pointLayer.naturalHeight || S.pointLayer.height;
+    ctx.drawImage(S.pointLayer, 0, 0, layerWidth, layerHeight, 0, 0, S.img.naturalWidth, S.img.naturalHeight);
   }
   if ($("#showAnn").checked) {
     const fs = 12 / S.zoom;
@@ -1277,34 +1286,71 @@ async function loadSamples() {
 }
 
 // ---------------- 格式转换配置 ----------------
-async function loadConversionProfiles() {
-  try {
-    const r = await (await api("/api/conversion/profiles")).json();
-    S.profiles = r.profiles;
-    $("#profileList").innerHTML = r.profiles.length ? r.profiles.map((p, i) => {
-      const s = p.profile.adapter || {}, count = [s.cameras, s.lidars, s.annotations].filter(Boolean).length;
-      return `<div class="profile-row" data-i="${i}"><b>${esc(p.name)}</b>${p.description ? `<span class="muted"> · ${esc(p.description)}</span>` : ""}
-        <span class="muted"> · ${count} 类映射</span><span class="profile-actions">
-        <a href="#" data-a="script">下载脚本</a><a href="#" data-a="json">配置 JSON</a><a href="#" data-a="del">删除</a></span></div>`;
-    }).join("") : '<span class="muted">还没有保存的配置。可下载自动识别结果为适配器，包装成配置后导入。</span>';
-    for (const row of $("#profileList").querySelectorAll(".profile-row")) {
-      const p = r.profiles[+row.dataset.i];
-      for (const a of row.querySelectorAll("a")) a.onclick = async (e) => {
-        e.preventDefault();
-        if (a.dataset.a === "script") {
-          try {
-            const resp = await api(`/api/conversion/profiles/${encodeURIComponent(p.name)}/script`);
-            downloadBlob(await resp.blob(), `${p.name}_convert.py`); status("转换脚本已下载；运行需安装 SensorLens", "ok");
-          } catch (err) { status("下载脚本失败: " + err.message, "err"); }
-        } else if (a.dataset.a === "json") {
-          downloadBlob(new Blob([JSON.stringify(p.profile, null, 2)], { type: "application/json" }), `${p.name}.json`);
-        } else if (confirm(`删除转换配置「${p.name}」？源数据不会受影响。`)) {
-          try { await api(`/api/conversion/profiles/${encodeURIComponent(p.name)}`, { method: "DELETE" }); await loadConversionProfiles(); }
-          catch (err) { status("删除失败: " + err.message, "err"); }
-        }
-      };
+async function loadConversionProfiles(preserveInferred = false) {
+  const preserveNames = preserveInferred && S.profileNamesReady && profilesAvailable;
+  const form = profileFormState();
+  S.profileNamesReady = false;
+  profileLoadFailed = false;
+  profilesAvailable = false;
+  $("#btnSaveInferred").disabled = true;
+  if (S.sessionInfo && !preserveNames) {
+    fillInferredProfiles();
+    const message = $("#profileInfo").textContent;
+    restoreProfileForm(form);
+    $("#profileInfo").textContent = message;
+  } else if (S.sessionInfo) $("#profileInfo").textContent = "正在重新读取已保存配置…";
+  const id = ++profileRequestId;
+  let currentForm = form;
+  return (async () => {
+    try {
+      const r = await (await api("/api/conversion/profiles")).json();
+      if (id !== profileRequestId) return;
+      const profiles = r.profiles;
+      if (!Array.isArray(profiles)) throw new Error("配置列表响应无效");
+      const currentForm = profileFormState();
+      $("#profileList").innerHTML = profiles.length ? profiles.map((p, i) => {
+        const s = p.profile.adapter || {}, count = [s.cameras, s.lidars, s.annotations].filter(Boolean).length;
+        return `<div class="profile-row" data-i="${i}"><b>${esc(p.name)}</b>${p.description ? `<span class="muted"> · ${esc(p.description)}</span>` : ""}
+          <span class="muted"> · ${count} 类映射</span><span class="profile-actions">
+          <a href="#" data-a="script">下载脚本</a><a href="#" data-a="json">配置 JSON</a><a href="#" data-a="del">删除</a></span></div>`;
+      }).join("") : '<span class="muted">还没有保存的配置。可下载自动识别结果为适配器，包装成配置后导入。</span>';
+      for (const row of $("#profileList").querySelectorAll(".profile-row")) {
+        const p = r.profiles[+row.dataset.i];
+        for (const a of row.querySelectorAll("a")) a.onclick = async (e) => {
+          e.preventDefault();
+          if (a.dataset.a === "script") {
+            try {
+              const resp = await api(`/api/conversion/profiles/${encodeURIComponent(p.name)}/script`);
+              downloadBlob(await resp.blob(), `${p.name}_convert.py`); status("转换脚本已下载；运行需安装 SensorLens", "ok");
+            } catch (err) { status("下载脚本失败: " + err.message, "err"); }
+          } else if (a.dataset.a === "json") {
+            downloadBlob(new Blob([JSON.stringify(p.profile, null, 2)], { type: "application/json" }), `${p.name}.json`);
+          } else if (confirm(`删除转换配置「${p.name}」？源数据不会受影响。`)) {
+            try { await api(`/api/conversion/profiles/${encodeURIComponent(p.name)}`, { method: "DELETE" }); await loadConversionProfiles(); }
+            catch (err) { status("删除失败: " + err.message, "err"); }
+          }
+        };
+      }
+      profilesAvailable = true;
+      S.profiles = profiles;
+      S.profileNamesReady = true;
+      if (S.sessionInfo) fillInferredProfiles(preserveNames);
+      restoreProfileForm(currentForm);
+      if (!S.profileNamesReady) {
+        $("#profileInfo").textContent = profileLoadFailed
+          ? "读取已保存配置失败，已停用识别候选；请重新加载页面或保存一个完整配置后重试。"
+          : "正在读取已保存配置，完成后生成不重名的识别结果…";
+      }
+    } catch (e) {
+      if (id !== profileRequestId) return;
+      profilesAvailable = false;
+      S.profileNamesReady = false;
+      profileLoadFailed = true;
+      $("#profileList").textContent = "读取转换配置失败: " + e.message;
+      if (S.sessionInfo) fillInferredProfiles();
+      restoreProfileForm(currentForm);
     }
-  } catch (e) { $("#profileList").textContent = "读取转换配置失败: " + e.message; }
+  })();
 }
 function downloadBlob(blob, name) {
   const u = URL.createObjectURL(blob), a = document.createElement("a");
@@ -1329,18 +1375,55 @@ function refreshProfileForm() {
   $("#profileInfo").textContent = inferred ? "当前编辑自动识别结果；名称已区分，可在保存前修改。"
     : selected ? "当前编辑导入的配置；可在保存前修改名称和说明。" : "请选择识别结果或导入完整配置。";
 }
-function fillInferredProfiles() {
+function profileFormState() {
+  const index = +$("#profileInferred").value;
+  return { mode: S.profileMode, selectedProfile: S.selectedProfile,
+    token: S.profileMode === "inferred" ? S.inferredProfiles[index]?.token : null };
+}
+function restoreProfileForm(state) {
+  if (!state) return;
+  if (state.mode === "selected" && state.selectedProfile) {
+    S.profileMode = "selected";
+    S.selectedProfile = state.selectedProfile;
+  } else {
+    const index = S.inferredProfiles.findIndex((p) => p?.token === state.token);
+    if (index < 0) return;
+    S.profileMode = "inferred";
+    $("#profileInferred").value = String(index);
+  }
+  refreshProfileForm();
+}
+function fillInferredProfiles(preserveNames = false) {
+  if (!S.profileNamesReady) {
+    S.profileMode = "inferred";
+    S.inferredProfiles = [];
+    const list = $("#profileInferred"); list.innerHTML = "";
+    $("#profileInferredRow").hidden = true;
+    $("#btnSaveInferred").disabled = true;
+    refreshProfileForm();
+    $("#profileInfo").textContent = profileLoadFailed
+      ? "读取已保存配置失败，已停用识别候选；请重新加载页面或保存一个完整配置后重试。"
+      : "正在读取已保存配置，完成后生成不重名的识别结果…";
+    return;
+  }
+  const formats = (S.sessionInfo?.index_info?.inferred_formats || []).filter((f) => f.adapter);
+  const previous = preserveNames ? S.inferredProfiles : [];
   S.profileMode = "inferred";
   S.inferredProfiles = [];
   const list = $("#profileInferred"); list.innerHTML = "";
   const used = new Set((S.profiles || []).map((p) => p.name));
-  for (const [i, f] of (S.sessionInfo?.index_info?.inferred_formats || []).entries()) {
-    if (!f.adapter) continue;
-    const name = inferredProfileName(f.role, used);
+  for (const [i, f] of formats.entries()) {
+    const old = previous[i];
+    let name = old?.name || inferredProfileName(f.role, used);
+    // 只有当前候选自己保存过的名称才能复用；兄弟候选不能借此覆盖已保存配置。
+    if (used.has(name) && old?.savedName !== name) name = inferredProfileName(f.role, used);
     used.add(name);
-    const profile = { name, description: "由当前会话自动识别结果保存", adapter: f.adapter };
+    const profile = { token: old?.token || ++S.profileCandidateSeq, name, savedName: old?.savedName,
+      description: old?.description || "由当前会话自动识别结果保存", adapter: f.adapter };
     const n = S.inferredProfiles.push(profile) - 1;
-    const o = document.createElement("option"); o.value = n; o.textContent = `${profile.name} · ${(f.notes || []).length} 条依据`;
+    const o = document.createElement("option");
+    o.value = n;
+    o.textContent = old?.savedName ? `${name} · 已保存` : `${name} · ${(f.notes || []).length} 条依据`;
     list.appendChild(o);
   }
   $("#profileInferredRow").hidden = !S.inferredProfiles.length;
@@ -1348,22 +1431,56 @@ function fillInferredProfiles() {
   refreshProfileForm();
 }
 async function saveSelectedProfile(profile, inferred = false) {
+  const sessionId = S.sid, sessionInfo = S.sessionInfo;
+  const inferredIndex = inferred ? S.inferredProfiles.indexOf(profile) : -1;
+  const candidate = inferred ? S.inferredProfiles[inferredIndex] : null;
+  if (candidate) profile = candidate;
+  if (inferred && !S.profileNamesReady) {
+    status(profileLoadFailed ? "已保存配置读取失败，无法确认名称；请重试读取后再保存" : "正在读取已保存配置，请稍候再保存", "warn");
+    return;
+  }
+  if (inferred && !profilesAvailable) {
+    status("无法确认已有配置名称，已阻止推断配置保存；请重试读取配置列表", "warn");
+    return;
+  }
   if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
     status("请先读取完整的转换配置 JSON（含 name 和 adapter）", "warn");
     return;
   }
   const updated = { ...profile, name: $("#profileName").value.trim() || profile.name,
     description: $("#profileDescription").value };
-  const inferredIndex = inferred ? S.inferredProfiles.indexOf(profile) : -1;
+  const priorSavedName = inferred ? profile.savedName : null;
+  const siblingCollision = inferred && S.inferredProfiles.some((p, i) => i !== inferredIndex && p.name === updated.name);
+  if (inferred && (siblingCollision || S.profiles.some((p) => p.name === updated.name && p.name !== priorSavedName))) {
+    status("配置名称已存在，请更换名称后重试", "warn");
+    return;
+  }
   if (S.selectedProfile === profile) S.selectedProfile = updated;
+  const sameSession = () => S.sid === sessionId && S.sessionInfo === sessionInfo;
+  const currentCandidate = () => inferred && candidate && sameSession()
+    ? S.inferredProfiles.find((p) => p?.token === candidate.token) : null;
   try {
     const r = await (await api("/api/conversion/profiles", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(updated) })).json();
-    await loadConversionProfiles();
-    if (inferredIndex >= 0) {
-      S.inferredProfiles[inferredIndex] = updated;
-      $("#profileInferred").selectedIndex = inferredIndex;
-      $("#profileInferred").options[inferredIndex].textContent = `${updated.name} · 已保存`;
+      body: JSON.stringify({ ...updated, create_if_missing: inferred && !priorSavedName }) })).json();
+    const active = currentCandidate();
+    if (active) active.savedName = r.name;
+    // 保存会改变全局名称集合。即使调用期间切换了会话，也必须重新读取，
+    // 否则新会话可能沿用刚被占用的名称并覆盖刚保存的配置。
+    await loadConversionProfiles(true);
+    if (!S.profileNamesReady) {
+      status(`转换配置「${r.name}」已保存，但重新读取配置失败；识别候选已停用`, "warn");
+      return r;
+    }
+    if (!sameSession()) {
+      status(`转换配置「${r.name}」已保存`, "ok");
+      return r;
+    }
+    const savedCandidate = currentCandidate();
+    if (savedCandidate) {
+      const index = S.inferredProfiles.indexOf(savedCandidate);
+      S.inferredProfiles[index] = { ...savedCandidate, ...updated, token: candidate.token, savedName: r.name };
+      $("#profileInferred").selectedIndex = index;
+      $("#profileInferred").options[index].textContent = `${r.name} · 已保存`;
     }
     S.profileMode = inferred ? "inferred" : "selected";
     refreshProfileForm();

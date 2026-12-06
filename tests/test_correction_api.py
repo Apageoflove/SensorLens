@@ -334,6 +334,24 @@ def test_conversion_profile_crud_script_and_adapter_separation(api):
     compile(script.text, "<downloaded-converter>", "exec")
     assert client.post("/api/conversion/profiles", json={"adapter": profile["adapter"]}).status_code == 400
     assert client.post("/api/conversion/profiles", json=dict(profile, name="../escape")).status_code == 400
+    # Unsaved inferred candidates use atomic create-only writes: a second
+    # session cannot overwrite a profile created while its POST was in flight.
+    other = dict(profile, name="new_mapping", adapter={"frames": "other[*]"})
+    created = client.post("/api/conversion/profiles", json=dict(other, create_if_missing=True))
+    assert created.status_code == 200, created.text
+    listed = client.get("/api/conversion/profiles").json()["profiles"]
+    assert next(p["profile"] for p in listed if p["name"] == "new_mapping") == other
+    assert not list(server.CONVERSION_DIR.glob("*.tmp"))
+    conflict = client.post("/api/conversion/profiles", json=dict(other, adapter={"frames": "changed[*]"}, create_if_missing=True))
+    assert conflict.status_code == 409, conflict.text
+    listed = client.get("/api/conversion/profiles").json()["profiles"]
+    assert next(p["profile"] for p in listed if p["name"] == "new_mapping") == other
+    assert next(p["profile"] for p in listed if p["name"] == "vendor_mapping") == profile
+    assert not list(server.CONVERSION_DIR.glob("*.tmp"))
+    assert client.delete("/api/conversion/profiles/new_mapping").status_code == 200
+    replacement = dict(profile, description="explicit replacement")
+    assert client.post("/api/conversion/profiles", json=replacement).status_code == 200
+    assert client.get("/api/conversion/profiles").json()["profiles"][0]["profile"] == replacement
     assert client.get("/api/conversion/profiles/missing/script").status_code == 404
     assert client.delete("/api/conversion/profiles/vendor_mapping").json()["deleted"] == "vendor_mapping"
     assert client.get("/api/conversion/profiles").json()["profiles"] == []
